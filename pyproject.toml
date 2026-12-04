@@ -1,0 +1,11 @@
+[project]
+name = "rabbitagents"
+version = "0.1.0"
+description = "RabbitAgents - Autonomous Multi-Agent Orchestration Platform"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.rabbit]
+entry = "run.py"
+# 零依赖：后端仅使用 Python 标准库（http.server / sqlite3 / threading / urllib）
+# 前端为原生 HTML/CSS/JS，无构建步骤

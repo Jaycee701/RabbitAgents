@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>RabbitAgents · 控制中心</title>
+<link rel="icon" href="/assets/favicon.ico" sizes="any" />
+<link rel="icon" type="image/png" href="/assets/favicon.png" />
+<link rel="apple-touch-icon" href="/assets/rabbit-logo-256.png" />
+<!-- 主题引导必须在样式表之前：见 theme-boot.js 顶部说明（CSP 禁内联，故独立文件） -->
+<script src="/theme-boot.js"></script>
+<script src="/ui-kit.js"></script>
+<link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">
+        <img src="/assets/rabbit-logo-128.png" alt="RabbitAgents" />
+      </div>
+      <div class="brand-text">
+        <b>RabbitAgents</b>
+        <span>多 Agent 编排 · 控制台</span>
+      </div>
+    </div>
+
+    <nav class="nav" id="nav">
+      <a href="#/dashboard" data-icon="grid" aria-label="控制总览" title="控制总览"><span class="ico"></span><span class="lbl">控制总览</span><span class="cnt">0</span></a>
+    </nav>
+    <div class="side-sec"><span>模块</span></div>
+    <!-- 攻击图、主 Agent 会话都是项目级视图，2026-11-12 起迁到「项目流程」页
+         顶部工具条（renderHeader 的 tasks 分支），这里不再挂全局入口。 -->
+    <nav class="nav" id="navMain">
+      <a href="#/tasks" data-icon="tree" aria-label="项目流程" title="项目流程"><span class="ico"></span><span class="lbl">项目流程</span><span class="cnt">0</span></a>
+      <a href="#/agents" data-icon="cpu" aria-label="Agent 池" title="Agent 池"><span class="ico"></span><span class="lbl">Agent 池</span><span class="cnt">0</span></a>
+      <a href="#/memory" data-icon="brain" aria-label="记忆中心" title="记忆中心"><span class="ico"></span><span class="lbl">记忆中心</span><span class="cnt">0</span></a>
+      <a href="#/security" data-icon="shield" aria-label="安全审批" title="安全审批"><span class="ico"></span><span class="lbl">安全审批</span><span class="cnt">0</span></a>
+      <a href="#/mcp" data-icon="merge" aria-label="MCP 工具" title="MCP 工具网关"><span class="ico"></span><span class="lbl">MCP 工具</span><span class="cnt">0</span></a>
+      <a href="#/traces" data-icon="search" aria-label="执行检索" title="执行检索：按关键词找「哪次执行里出现过」"><span class="ico"></span><span class="lbl">执行检索</span><span class="cnt"></span></a>
+      <a href="#/stats" data-icon="pulse" aria-label="工具统计" title="工具用量统计"><span class="ico"></span><span class="lbl">工具统计</span><span class="cnt"></span></a>
+      <a href="#/templates" data-icon="doc" aria-label="任务模板" title="任务模板市场"><span class="ico"></span><span class="lbl">任务模板</span><span class="cnt"></span></a>
+      <a href="#/bridges" data-icon="cpu" aria-label="Bridge 健康" title="Bridge 健康检查"><span class="ico"></span><span class="lbl">Bridge 健康</span><span class="cnt"></span></a>
+      <a href="#/conversation" data-icon="chat" aria-label="集合会话" title="Agent 集合会话"><span class="ico"></span><span class="lbl">集合会话</span><span class="cnt"></span></a>
+      <a href="#/assets" data-icon="folder" aria-label="资产与发现" title="资产与发现"><span class="ico"></span><span class="lbl">资产与发现</span><span class="cnt">0</span></a>
+      <a href="#/reports" data-icon="doc" aria-label="报告中心" title="报告中心"><span class="ico"></span><span class="lbl">报告中心</span><span class="cnt">0</span></a>
+      <a href="#/settings" data-icon="gear" aria-label="系统设置" title="系统设置"><span class="ico"></span><span class="lbl">系统设置</span><span class="cnt"></span></a>
+    </nav>
+
+    <div class="side-sec"><span>会话列表</span><span class="more" id="sessMore"></span></div>
+    <div class="sessions" id="sessionList"></div>
+
+    <div class="side-foot">
+      <div class="master-chip" id="masterChip">
+        <span class="dot"></span>
+        <div>
+          <b>Rabbit Master</b>
+          <small id="masterMode">连接中…</small>
+        </div>
+      </div>
+      <div class="conn" id="connState">SSE 未连接</div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="chiprow" id="chipRow">
+        <div class="chip mode" id="chipMode"><span>多任务线 · 会话过程 Chat</span></div>
+      </div>
+      <div class="top-actions">
+        <div class="chip" id="chipIdentity" title="当前身份与权限"><i class="dot"></i><span>本地</span></div>
+        <div class="chip" id="chipInflight"><i class="dot live"></i><span>0 执行中</span></div>
+        <div class="chip" id="chipApprovals"><i class="dot warn"></i><span>0 待审批</span></div>
+        <button class="btn ghost theme-btn" id="btnTheme" data-act="toggleTheme"
+                title="切换深浅色（Ctrl+Shift+L）" aria-label="切换深浅色"></button>
+        <button class="btn primary" id="btnNewProject">+ 新建项目</button>
+      </div>
+    </header>
+
+    <div id="projHead"></div>
+    <section class="view" id="view"></section>
+    <footer class="handoff" id="handoff">
+      <div class="hd-lead"><i></i><b>材料交接</b><span class="pill" id="hdPill">实时</span></div>
+      <div class="hd-body" id="hdBody">
+        <div class="hd-line"><span class="k">事件</span><span class="v">等待事件…</span></div>
+      </div>
+      <div class="hd-assist">
+        <span class="hd-assist-label">协作助手</span>
+        <div class="assist" id="assistRow"></div>
+      </div>
+      <div class="hd-tools" id="hdTools"></div>
+    </footer>
+  </main>
+</div>
+
+<div class="toasts" id="toasts"></div>
+<div class="modal-wrap" id="modalWrap" hidden>
+  <div class="modal" id="modal"></div>
+</div>
+
+<script src="/chat.js"></script>
+<script src="/graph.js"></script>
+<script src="/flow.js"></script>
+<script src="/app-core.js"></script>
+<script src="/app-analytics.js"></script>
+<script src="/app-reports.js"></script>
+<script src="/app-board.js"></script>
+<script src="/app-inspect.js"></script>
+<script src="/app-settings.js"></script>
+<script src="/app-ops.js"></script>
+<script src="/app-modals.js"></script>
+<script src="/app-boot.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "platform": "http://127.0.0.1:8000",
+  "comment": "多终端桥配置模板：每项=一个「终端 → 拉取型 Worker」。concurrency 只管同时能跑几个任务；accept 是平台硬过滤的权限边界（read/write/exec 的子集）；strengths 是自然语言能力自述，只作为主 Agent 分析各 Agent 能力时的素材。改完跑 python tools/start_bridges.py 生效。本文件是模板：复制为 bridges.json 后按本机实际填写，bridges.json 含本机运营数据不进版本库。",
+  "terminals": [
+    {
+      "id": "my-cli-1",
+      "provider": "claude",
+      "name": "My Claude Review",
+      "concurrency": 3,
+      "accept": "read,write,exec",
+      "claude_tools": "Read,Bash",
+      "strengths": "结果复核与对照分析、交叉验证结论"
+    }
+  ]
+}

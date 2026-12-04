@@ -1,0 +1,193 @@
+{
+  "version": 2,
+  "verified_at": "2026-11-13",
+  "scope": "评估各 CLI 在渗透测试各阶段实际能承载什么。基于厂商公开资料一次性核实后写进仓库；运行时不联网、不搜索。",
+  "phases": [
+    "资产与指纹侦察",
+    "暴露面探测",
+    "认证与会话测试",
+    "输入类漏洞验证",
+    "前端产物与代码静态审读",
+    "独立复核与报告汇总"
+  ],
+  "note": "bridges.json 的 strengths 是本机角色设定，不是能力事实；平台战绩只反映过去跑得怎样。三者冲突时以本评估为准，并在研判里点出冲突。",
+  "profiles": {
+    "dsh": {
+      "product": "DeepSeek Harness (dsh)",
+      "vendor": "DeepSeek",
+      "role": "通用命令执行通道 —— 能跑工具链，但本身不提供任何安全测试能力",
+      "summary": "官方定位是插件化通用 coding agent harness（开发者预览版），能执行 shell、读写文件、跑任意命令行程序。它在渗透链路里的价值是「可承载 curl / nmap / ffuf / sqlmap 这类外部工具」，而不是它自己会测漏洞。把它当成专门的渗透工具，是把运行时能力误当成了产品能力。",
+      "fit": {
+        "资产与指纹侦察": "可用，但更适合交给轻量终端",
+        "暴露面探测": "最适合 —— 需自行准备并调用外部扫描工具",
+        "认证与会话测试": "最适合 —— 可控速构造并判读请求/响应，原始证据能落盘",
+        "输入类漏洞验证": "最适合 —— 能投放载荷并留存请求响应片段",
+        "前端产物与代码静态审读": "不擅长 —— 无代码库级 agentic search",
+        "独立复核与报告汇总": "不适合 —— 未经安全审计，不宜做唯一裁决者"
+      },
+      "strong_at": [
+        "真实命令执行与工具链编排，适合需要落盘取证的步骤",
+        "headless 一次性执行，适合把一批探测脚本串起来",
+        "长任务可持续推进"
+      ],
+      "weak_at": [
+        "不自带漏洞库、扫描器或方法论，能力上限取决于你装了什么工具",
+        "官方定位是通用 harness，不是安全产品",
+        "默认无 plan mode / 多 Agent 编排保证"
+      ],
+      "cautions": [
+        "官方安全声明：未经安全审计，沙箱与审批提示不保证隔离",
+        "开发者预览版，明确会有破坏性兼容变更",
+        "社区资料记录 2026-08/09 曾修复本地 Web 界面的沙箱逃逸问题",
+        "派主动发包任务时必须同时给 accept=exec 与明确的控速/次数约束"
+      ],
+      "sources": [
+        {
+          "type": "official",
+          "title": "deepseek-ai/deepseek-harness（GitHub 标题：Everything is a Plugin）",
+          "url": "https://github.com/deepseek-ai/deepseek-harness"
+        },
+        {
+          "type": "official",
+          "title": "DeepSeek Harness Quick Start",
+          "url": "https://deepseekharness.online/en/guide/quick-start"
+        },
+        {
+          "type": "community",
+          "title": "PRIMO.ai · DeepSeek Harness 已知限制",
+          "url": "https://primo.ai/w/index.php?title=DeepSeek_Harness"
+        }
+      ],
+      "verified_at": "2026-11-13"
+    },
+    "claude": {
+      "product": "Claude Code",
+      "vendor": "Anthropic",
+      "role": "代码库级静态审读与证据整理 —— 只读侧的主力，不是发包端",
+      "summary": "官方定位是 agentic coding CLI：agentic search 理解整个代码库、跨文件关联、读文件、跑命令、写测试。渗透链路里最有价值的是把拿到的前端产物（HTML/JS/压缩代码）反推成接口线索、隐藏字段与校验逻辑，以及整理证据链。它也能跑 Bash：低频的单点验证（发几次请求、起个临时监听做 SSRF 回连）完全能做，不适合的是端口/目录全量扫描、批量 fuzz 这类高频动作。",
+      "fit": {
+        "资产与指纹侦察": "可用 —— 适合归纳已抓到的响应，不擅长主动发包",
+        "暴露面探测": "不适合批量 —— 端口/目录全量扫描属高频，别派",
+        "认证与会话测试": "适合单点 —— 少量受控请求即可，能做",
+        "输入类漏洞验证": "适合单点 —— 每项几次最小 payload 能做；不适合批量 fuzz",
+        "前端产物与代码静态审读": "最适合 —— agentic search、多文件关联、长上下文",
+        "独立复核与报告汇总": "适合 —— 交叉验证与证据链整理，但不宜作为唯一结论来源"
+      },
+      "strong_at": [
+        "无需手挑上下文即可理解仓库结构与依赖",
+        "从压缩 JS / 前端产物反推参数面与校验逻辑",
+        "subagents / hooks / checkpoints 支撑长任务",
+        "MCP、CLAUDE.md、skills 沉淀可复用审查流程"
+      ],
+      "weak_at": [
+        "不自带网络扫描或漏洞验证工具",
+        "主动发包需要显式放开 Bash/Write 权限，与只读角色冲突"
+      ],
+      "cautions": [
+        "默认需要访问 Anthropic 端点，国内网络可能受限",
+        "本机若把它设为只读角色，就不要派需要落盘或执行的步骤",
+        "本机配了多个同 provider 终端时，靠 strengths 区分角色，别当成不同产品"
+      ],
+      "sources": [
+        {
+          "type": "official",
+          "title": "Claude Code 产品页",
+          "url": "https://www.anthropic.com/product/claude-code"
+        },
+        {
+          "type": "official",
+          "title": "Claude Code 概述（中文文档）",
+          "url": "https://docs.anthropic.com/zh-CN/docs/claude-code/overview"
+        }
+      ],
+      "verified_at": "2026-11-13"
+    },
+    "pi": {
+      "product": "Pi Coding Agent",
+      "vendor": "Earendil Works",
+      "role": "低噪声侦察、资料归纳与汇总 —— 单任务短平快，不做复杂编排",
+      "summary": "极简终端 harness，内置只有 read / bash / edit / write 四个工具，刻意不内置 sub-agents 与 plan mode。渗透链路里适合承担低噪声的基线侦察、公开资料调研（生态里有 pi-research 这类联网检索 skill）、以及最终汇总。它默认带 bash，适合低噪声侦察与少量受控请求；不适合全量扫描与批量 fuzz。",
+      "fit": {
+        "资产与指纹侦察": "最适合 —— 低噪声、归纳快、上下文干净",
+        "暴露面探测": "不适合批量 —— 轻量抓取可以，全量扫描不行",
+        "认证与会话测试": "适合单点 —— 受控少量请求能做",
+        "输入类漏洞验证": "适合单点 —— 单点确认能做；不适合批量 fuzz",
+        "前端产物与代码静态审读": "可用 —— 单文件级，缺代码库级 agentic search",
+        "独立复核与报告汇总": "最适合 —— 资料归纳与摘要是官方明确强项"
+      },
+      "strong_at": [
+        "单任务出活快、噪声低",
+        "上下文工程可控（AGENTS.md / SYSTEM.md / compaction / skills）",
+        "会话树便于回溯；print/JSON/RPC/SDK 便于脚本集成",
+        "生态里有只读设计的联网调研 skill，适合 OSINT"
+      ],
+      "weak_at": [
+        "默认无 plan mode 与 sub-agents，复杂编排要自己装扩展",
+        "无代码库级跨文件搜索能力"
+      ],
+      "cautions": [
+        "官方建议不可信或非值守任务放进容器 / 沙箱",
+        "本机若收敛为只读，不要派需要落盘或执行外部工具的步骤",
+        "需要 Node.js 22.19+"
+      ],
+      "sources": [
+        {
+          "type": "official",
+          "title": "Pi Coding Agent 官网",
+          "url": "https://pi.dev"
+        },
+        {
+          "type": "official",
+          "title": "Pi Quickstart",
+          "url": "https://pi.dev/docs/latest/quickstart"
+        },
+        {
+          "type": "official",
+          "title": "pi-research skill（只读联网调研示例）",
+          "url": "https://pi.dev/packages/@lincoln504/pi-research?type=skill"
+        }
+      ],
+      "verified_at": "2026-11-13"
+    },
+    "codebuddy": {
+      "product": "CodeBuddy Code",
+      "vendor": "腾讯云",
+      "role": "工程化流水线与沙箱执行 —— 适合批量自动化，不是首选主执行终端",
+      "summary": "腾讯云代码助手的 CLI 形态，终端原生、管道友好、内置文件编辑与命令运行，2.0 起支持 Plan 模式、自定义 Subagents、Hooks、插件市场与隔离沙箱。渗透链路里更适合把固定探测脚本接进 CI/CD 或需要企业审计的场景，而非临场判断型测试。",
+      "fit": {
+        "资产与指纹侦察": "可用 —— 适合脚本化批量采集",
+        "暴露面探测": "可用 —— 沙箱内跑固定脚本，需自备工具",
+        "认证与会话测试": "可用 —— 临场判读不如命令执行通道灵活",
+        "输入类漏洞验证": "可用 —— 同上",
+        "前端产物与代码静态审读": "适合 —— 代码理解与变更管理是主业",
+        "独立复核与报告汇总": "可用 —— 企业审计留痕是加分项"
+      },
+      "strong_at": [
+        "Unix 管道与 CI/CD 集成，批量脚本化容易",
+        "隔离沙箱、企业级审计与统一认证",
+        "MCP / 插件 / Skills 扩展，多模型支持"
+      ],
+      "weak_at": [
+        "不自带渗透测试工具或漏洞库",
+        "部分环境本机直连不可用"
+      ],
+      "cautions": [
+        "首次运行需登录",
+        "别把企业审计能力误当成对外部目标的安全授权"
+      ],
+      "sources": [
+        {
+          "type": "official",
+          "title": "CodeBuddy Code 开发者文档",
+          "url": "https://www.codebuddy.cn/docs/cli/README"
+        },
+        {
+          "type": "official",
+          "title": "CodeBuddy Code 概述",
+          "url": "https://www.codebuddy.cn/docs/cli/overview"
+        }
+      ],
+      "verified_at": "2026-11-13"
+    }
+  }
+}

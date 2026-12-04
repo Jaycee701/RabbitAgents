@@ -1,0 +1,52 @@
+# 密钥与本地状态：一律不进版本库
+.env
+.env.local
+*.key
+*.pem
+
+# 运行期数据（含任务、报告、证据、日志、SQLite 库）
+data/
+# 旧版桥状态目录（已迁到 data/bridge-state；保留忽略规则，防止回退时又进版本库）
+tools/.bridge/
+reports/
+evidence/
+screenshots/
+.tmp/
+# .tmp* 覆盖 .tmp-preview.html / .tmp-shot.png / .tmp-tasks.json 这类点文件
+# （.tmp/ 目录模式匹配不到它们，2026-12-02 评审后补）
+.tmp*
+.trash*/
+*.bak*
+*.bak-*
+
+# 本机终端桥配置（运营数据，含各终端并发/权限/自述；分发用 bridges.json.example）
+bridges.json
+bridges.json.bak-*
+
+# 通用通道配置（含本机 bin 路径与 env，可能带绝对路径/凭据；分发时留空模板）
+generic_providers.json
+generic_providers.json.bak-*
+
+# 运行/侦察产物目录（真实作业残留，不进版本库）
+recon/
+output/
+artifacts/
+
+# 启动器打包产物（python tools/build_launcher.py 生成；分发用，不进版本库）
+RabbitAgents-Launcher.exe
+_internal/
+build_launcher/
+
+# 历史评估报告目录（含第三方抓取证据 phpinfo.body / SpryAssets 等，不进版本库；
+# docs/*.md 的审计修复文档是项目资产，保留追踪）
+docs/fe-audit-*/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+
+# 编辑器
+.idea/
+.vscode/

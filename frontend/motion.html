@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RabbitAgents · 动效清单</title>
+<style>
+:root{
+  --run:#2f6bed; --ok:#1f9d6b; --warn:#d98600; --fail:#d9534f; --accent:#00897b;
+  --text:#1b2129; --muted:#6b7684; --line:#e3e8ef; --line-2:#d3dbe6;
+  --panel:#ffffff; --panel-2:#f7f9fc; --bg:#eef1f6;
+  --shadow-1:0 1px 2px rgba(20,30,50,.05);
+  --shadow-2:0 4px 14px rgba(20,30,50,.08);
+}
+*{box-sizing:border-box}
+body{
+  margin:0; padding:0; background:var(--bg); color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  font-size:14px; line-height:1.6;
+}
+.wrap{max-width:1080px;margin:0 auto;padding:28px 22px 80px}
+h1{font-size:22px;margin:0 0 6px;letter-spacing:-.3px}
+.lede{color:var(--muted);margin:0 0 26px;font-size:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(430px,1fr));gap:14px}
+@media (max-width:920px){ .grid{grid-template-columns:1fr} }
+
+/* 每个效果的展示单元 */
+.demo{
+  display:flex; flex-direction:column; gap:12px; align-items:stretch;
+  background:var(--panel); border:1px solid var(--line); border-radius:14px;
+  padding:15px 17px; box-shadow:var(--shadow-1);
+}
+.what{width:100%}
+.what b{display:block;font-size:13.5px;font-weight:650;margin-bottom:3px}
+.what span{display:block;font-size:11.5px;color:var(--muted);line-height:1.5}
+/* .tag 也是 span，会被上面那条 display:block 拉成整行宽，背景铺开变成一条绿带。
+   特异性 .what span (0,1,1) > .tag (0,1,0)，必须显式压回来。 */
+.what span.tag{display:inline-block;width:auto;color:var(--ok);background:#e8f7f0;
+  border-radius:20px;padding:1px 7px;font-size:10px;margin:2px 0 4px}
+.what code{background:var(--panel-2);border:1px solid var(--line);border-radius:4px;padding:0 4px;font-size:10.5px;color:#4a5462}
+.stage{display:flex;align-items:center;gap:14px;min-height:64px;position:relative;overflow:hidden;border-radius:10px}
+@media (max-width:720px){ .demo{grid-template-columns:1fr;gap:10px} }
+
+/* ── 演示用卡片（复刻真实 .node 的关键观感）── */
+.dcard{
+  position:relative;display:flex;gap:10px;align-items:center;
+  background:#fff;border:1px solid var(--line);border-radius:12px;
+  padding:11px 13px;min-width:210px;cursor:pointer;
+  box-shadow:var(--shadow-1);
+  transition:transform .18s cubic-bezier(.22,1,.36,1),box-shadow .18s,border-color .18s,background .18s;
+}
+.dcard .ph{
+  width:32px;height:32px;border-radius:50%;display:grid;place-items:center;flex:none;
+  font-size:12px;font-weight:700;color:#c2410c;background:#fff1e8;position:relative;
+}
+.dcard .nm{font-size:13px;font-weight:600;display:block}
+.dcard .sub{font-size:11px;color:var(--muted);display:block}
+.dcard .st{font-size:11px;color:var(--ok);margin-left:auto;display:flex;align-items:center;gap:4px;white-space:nowrap}
+.dcard .st i{width:5px;height:5px;border-radius:50%;background:var(--ok);display:inline-block}
+.dcard:hover{transform:translateY(-3px);border-color:var(--line-2);
+  box-shadow:var(--shadow-2),0 8px 22px -8px rgba(47,107,237,.26),0 0 0 1px rgba(47,107,237,.10) inset}
+.dcard:hover .nm{color:var(--run)}
+
+/* 左缘色条（完成态） */
+.dcard.done::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;border-radius:3px;
+  background:linear-gradient(180deg,transparent,var(--ok),transparent);opacity:.85}
+
+/* ── 运行中：边框呼吸 ── */
+@keyframes glowBreath{0%,100%{opacity:.10}50%{opacity:1}}
+.dcard.running::after{content:"";position:absolute;inset:-1.5px;border-radius:inherit;
+  border:1.5px solid var(--run);opacity:.2;pointer-events:none;
+  animation:glowBreath 2.6s ease-in-out infinite}
+@keyframes floatY{0%,100%{transform:translateY(0)}50%{transform:translateY(-3.5px)}}
+.dcard.running{animation:floatY 3.6s ease-in-out infinite}
+
+/* ── 徽章脉冲 ── */
+@keyframes badgePulse{0%{box-shadow:0 0 0 0 rgba(47,107,237,.85),0 0 6px rgba(47,107,237,.6)}70%{box-shadow:0 0 0 10px rgba(47,107,237,0),0 0 0 rgba(47,107,237,0)}100%{box-shadow:0 0 0 0 rgba(47,107,237,0),0 0 0 rgba(47,107,237,0)}}
+.dcard.running .st i{background:var(--run);animation:badgePulse 1.8s ease-out infinite}
+
+/* ── 标题流光 ── */
+@keyframes titleSheen{0%{background-position:-140% 0}100%{background-position:240% 0}}
+/* 只有在支持 background-clip:text 时才把文字设成透明；
+   否则文字会整段消失（比"看不出动效"严重得多）。 */
+@supports ((-webkit-background-clip:text) or (background-clip:text)){
+  .dcard.running .nm{
+    background-image:linear-gradient(100deg,var(--text) 0%,var(--text) 42%,var(--run) 50%,var(--text) 58%,var(--text) 100%);
+    background-size:220% 100%;-webkit-background-clip:text;background-clip:text;
+    -webkit-text-fill-color:transparent;animation:titleSheen 2.8s linear infinite;
+  }
+}
+/* ── 头像浮动 ── */
+@keyframes avatarSway{0%,100%{transform:translateY(0) scale(1)}50%{transform:translateY(-3px) scale(1.06)}}
+.dcard.running .ph{animation:avatarSway 4.2s ease-in-out infinite}
+
+/* ── 点击回弹 ── */
+@keyframes tapPop{0%{transform:scale(1)}40%{transform:scale(.972)}100%{transform:scale(1)}}
+.tapdemo:active{animation:tapPop .22s cubic-bezier(.34,1.56,.64,1) both}
+
+/* ── 背景点阵漂移 ── */
+@keyframes gridDrift{from{background-position:0 0}to{background-position:22px 22px}}
+.dotbg{
+  width:100%;height:72px;border-radius:10px;border:1px solid var(--line);
+  background-color:#fbfcfe;
+  background-image:radial-gradient(circle,rgba(47,107,237,.24) 1px,transparent 1px);
+  background-size:20px 20px;animation:gridDrift 6s linear infinite;
+}
+/* ── 8. 光束扫过 ──────────────────────────────────────────────────────────
+   旧版是「空框 + 一团淡雾」：光扫过空白，方向和强度都看不出来，像没加载完。
+   现在舞台里放一层模拟卡片内容，光做成「宽提亮 + 中心光刃 + 蓝色尾迹」；
+   再加负延迟，打开页面就能看到光在中间，不用干等 2~3 秒。
+   方向仍是左→右；不用 filter，避免边缘和文字发虚。 */
+@keyframes beamSweep{
+  0%{transform:translateX(-70%) rotate(8deg);opacity:0}
+  8%{opacity:1} 92%{opacity:1}
+  100%{transform:translateX(180%) rotate(8deg);opacity:0}
+}
+.beamstage{position:relative;overflow:hidden;width:100%;height:88px;border-radius:10px;
+  border:1px solid #d9e4f5;background:linear-gradient(120deg,#eef3fb,#e5eefb);
+  box-shadow:inset 0 1px 3px rgba(47,107,237,.06)}
+.beamrow{position:absolute;inset:0;display:flex;align-items:center;gap:12px;padding:0 16px}
+.beamico{width:30px;height:30px;flex:none;border-radius:9px;
+  background:linear-gradient(135deg,#c3d5f2,#a9c2ec);box-shadow:0 2px 6px rgba(47,107,237,.14)}
+.beamlines{display:flex;flex-direction:column;gap:8px;flex:1}
+.beamlines i{display:block;height:8px;border-radius:5px;background:#cddbf0}
+.beamlines i.l1{width:46%}
+.beamlines i.l2{width:72%;height:6px;background:#d7e2f3}
+.beamlight{position:absolute;top:-30%;left:0;width:46%;height:160%;pointer-events:none;
+  background:linear-gradient(90deg,
+    transparent 0%,rgba(47,107,237,.06) 26%,rgba(120,200,255,.22) 42%,
+    rgba(255,255,255,.92) 50%,
+    rgba(120,200,255,.22) 58%,rgba(47,107,237,.06) 74%,transparent 100%);
+  animation:beamSweep 5s ease-in-out -1.6s infinite}
+.beamlight::after{content:"";position:absolute;top:0;bottom:0;left:50%;width:2px;
+  transform:translateX(-1px);
+  background:linear-gradient(180deg,transparent,rgba(47,107,237,.42) 25%,rgba(47,107,237,.42) 75%,transparent)}
+
+/* ── 进度环雷达 ── */
+@keyframes radarSpin{to{transform:rotate(360deg)}}
+@keyframes ringPulse{0%,100%{opacity:.9}50%{opacity:.3}}
+.ringdemo{position:relative;width:76px;height:76px;display:grid;place-items:center}
+.ringdemo::before{content:"";position:absolute;inset:-7px;border-radius:50%;
+  border:1.5px dashed rgba(47,107,237,.55);animation:radarSpin 4s linear infinite}
+.ringdemo .live{position:absolute;inset:8px;border-radius:50%;border:3px solid rgba(47,107,237,.55);
+  border-top-color:transparent;border-right-color:transparent;animation:radarSpin 3.6s linear infinite,ringPulse 1.9s ease-in-out infinite}
+.ringdemo b{font-size:15px;font-weight:700;color:var(--run)}
+
+/* ── 连线流动 ── */
+@keyframes dashMove{to{stroke-dashoffset:-220}}
+.wiredemo{width:100%;height:72px}
+
+/* ── 骨架屏 ── */
+@keyframes skelShimmer{0%{background-position:-180% 0}100%{background-position:280% 0}}
+.skel{border-radius:8px;background:linear-gradient(100deg,rgba(226,232,240,.7) 0%,rgba(226,232,240,.7) 38%,rgba(244,248,255,1) 50%,rgba(226,232,240,.7) 62%,rgba(226,232,240,.7) 100%);
+  background-size:220% 100%;animation:skelShimmer 1.5s ease-in-out infinite}
+.skelrow{display:flex;flex-direction:column;gap:7px;width:100%}
+.skelrow .l1{height:14px;width:62%}
+.skelrow .l2{height:14px;width:88%}
+.skelrow .l3{height:42px;width:100%}
+
+/* ── 视图入场（点按钮重播）── */
+@keyframes viewIn{from{opacity:0;transform:translateY(10px) scale(.995)}to{opacity:1;transform:translateY(0) scale(1)}}
+.entrydemo{width:100%;border:1px dashed var(--line-2);border-radius:10px;padding:12px;background:#fbfcfe}
+.entrydemo.play{animation:viewIn .34s cubic-bezier(.22,1,.36,1) both}
+
+/* ── 列表行色条 ── */
+.rowdemo{position:relative;padding:7px 10px;border-radius:7px;transition:background .16s}
+.rowdemo::before{content:"";position:absolute;left:0;top:18%;bottom:18%;width:2px;border-radius:2px;
+  background:var(--run);opacity:0;transform:scaleY(.3);
+  transition:opacity .16s,transform .22s cubic-bezier(.22,1,.36,1)}
+.rowdemo:hover{background:rgba(47,107,237,.05)}
+.rowdemo:hover::before{opacity:.75;transform:scaleY(1)}
+.rowdemo{width:100%}
+
+/* ── 弹窗 ── */
+@keyframes modalIn{from{opacity:0;transform:translateY(16px) scale(.985)}to{opacity:1;transform:translateY(0) scale(1)}}
+.modaldemo{border:1px solid var(--line);border-radius:10px;padding:10px 14px;background:#fff;box-shadow:var(--shadow-2)}
+.modaldemo.play{animation:modalIn .28s cubic-bezier(.22,1,.36,1) both}
+
+button.act{
+  border:1px solid var(--line-2);background:#fff;border-radius:8px;padding:6px 12px;
+  font-size:12px;cursor:pointer;color:var(--text);transition:background .15s,transform .15s,box-shadow .15s;
+}
+button.act:hover{background:#f4f7fc;box-shadow:var(--shadow-1);transform:translateY(-1px)}
+button.act:active{animation:tapPop .22s cubic-bezier(.34,1.56,.64,1) both;filter:brightness(.97)}
+
+.hint{font-size:11.5px;color:var(--muted);margin-top:4px}
+.tag{display:inline-block;font-size:10px;padding:1px 6px;border-radius:20px;background:#eef3ff;color:var(--run);margin-left:6px;vertical-align:1px}
+.tag.only-run{background:#e8f7f0;color:var(--ok)}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>动效清单 · 37 个</h1>
+  <p class="lede">
+    这一页把画布上的动效逐个摊开——<b>不需要任务正在跑</b>，打开就能全部看到。
+    带 <span class="tag only-run">需运行中</span> 标记的，只在任务处于执行状态时出现，
+    所以你在一个「4/4 已完成」的项目里看不到它们。
+  </p>
+
+  <div class="grid">
+
+    <!-- 1 -->
+    <div class="demo">
+      <div class="what"><b>1. 卡片抬升</b><span>悬停 · 位移 3px + 阴影加深 + 标题变色</span></div>
+      <div class="stage">
+        <div class="dcard done">
+          <span class="ph">本</span>
+          <div><span class="nm">鼠标移上来</span><span class="sub">recon · 本地执行器</span></div>
+          <span class="st"><i></i>已完成</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 2 -->
+    <div class="demo">
+      <div class="what"><b>2. 点击回弹</b><span>按下 · 缩到 0.972 再弹回，带轻微过冲</span></div>
+      <div class="stage"><button class="act tapdemo">按住我看效果</button></div>
+    </div>
+
+    <!-- 3 -->
+    <div class="demo">
+      <div class="what"><b>3. 外框呼吸</b><span class="tag only-run">需运行中</span><span>2.6s 一轮，透明度 0.15→0.75</span></div>
+      <div class="stage">
+        <div class="dcard running">
+          <span class="ph">本</span>
+          <div><span class="nm">扫描常见端口</span><span class="sub">port_scan · 本地执行器</span></div>
+          <span class="st"><i></i>运行中</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 4 -->
+    <div class="demo">
+      <div class="what"><b>4. 徽章脉冲</b><span class="tag only-run">需运行中</span><span>1.8s，同心圆向外扩散</span></div>
+      <div class="stage">
+        <div class="dcard running" style="animation:none">
+          <span class="ph">本</span>
+          <div><span class="nm">审计响应头</span><span class="sub">header_audit</span></div>
+          <span class="st" style="color:var(--run)"><i></i>运行中</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5 -->
+    <div class="demo">
+      <div class="what"><b>5. 标题流光</b><span class="tag only-run">需运行中</span><span>2.8s，一道亮光从字上扫过</span></div>
+      <div class="stage">
+        <div class="dcard running" style="animation:none">
+          <span class="ph">本</span>
+          <div><span class="nm">汇总自检结论</span><span class="sub">text_summarize</span></div>
+          <span class="st" style="color:var(--run)"><i></i>运行中</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 6 -->
+    <div class="demo">
+      <div class="what"><b>6. 头像浮动</b><span class="tag only-run">需运行中</span><span>4.2s 上下 2px，字形不旋转（旋转会糊）</span></div>
+      <div class="stage">
+        <div class="dcard running" style="animation:none">
+          <span class="ph">本</span>
+          <div><span class="nm">侦察本机服务</span><span class="sub">recon</span></div>
+          <span class="st" style="color:var(--run)"><i></i>运行中</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 7 -->
+    <div class="demo">
+      <div class="what"><b>7. 背景点阵漂移</b><span>6s 走一格 · 盯住格子看，能看出在移动</span></div>
+      <div class="stage"><div class="dotbg"></div></div>
+    </div>
+
+    <!-- 8 -->
+    <div class="demo">
+      <div class="what"><b>8. 光束扫过</b><span>5s 一轮 · 一道亮光从左往右斜着扫过内容</span></div>
+      <div class="stage">
+        <div class="beamstage">
+          <div class="beamrow"><span class="beamico"></span><div class="beamlines"><i class="l1"></i><i class="l2"></i></div></div>
+          <span class="beamlight"></span>
+        </div>
+      </div>
+    </div>
+
+    <!-- 9 -->
+    <div class="demo">
+      <div class="what"><b>9. 进度环雷达</b><span>外圈虚线 5s 转一圈，内圈弧 3.6s</span></div>
+      <div class="stage">
+        <div class="ringdemo"><span class="live"></span><b>75%</b></div>
+      </div>
+    </div>
+
+    <!-- 10 -->
+    <div class="demo">
+      <div class="what"><b>10. 连线流动</b><span>5s 走完一轮 · 盯虚线看，它在往右跑</span></div>
+      <div class="stage">
+        <svg class="wiredemo" viewBox="0 0 320 72" preserveAspectRatio="xMidYMid meet">
+          <path d="M10 20 C90 20, 230 52, 310 52" fill="none" stroke="#2e9e6b" stroke-width="2.2"
+                stroke-linecap="round" stroke-dasharray="9 3" stroke-opacity="1"
+                shape-rendering="geometricPrecision"
+                style="animation:dashMove 5s linear infinite"/>
+          <circle cx="10" cy="20" r="3" fill="#2e9e6b"/><circle cx="310" cy="52" r="3" fill="#2e9e6b"/>
+        </svg>
+      </div>
+    </div>
+
+    <!-- 11 -->
+    <div class="demo">
+      <div class="what"><b>11. 骨架屏</b><span>数据到达前的占位，比空白体面</span></div>
+      <div class="stage"><div class="skelrow"><div class="skel l1"></div><div class="skel l2"></div><div class="skel l3"></div></div></div>
+    </div>
+
+    <!-- 12 -->
+    <div class="demo">
+      <div class="what"><b>12. 视图入场</b><span>切换左侧导航时触发 · 淡入 + 上浮 10px</span></div>
+      <div class="stage">
+        <div style="width:100%">
+          <div class="entrydemo" id="entryDemo">切换页面时，整块内容会这样浮上来。</div>
+          <button class="act" style="margin-top:8px" data-replay="entryDemo">重播</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 13 -->
+    <div class="demo">
+      <div class="what"><b>13. 列表行色条</b><span>悬停 · 左侧 2px 色条从中间展开</span></div>
+      <div class="stage" style="display:block">
+        <div class="rowdemo">把鼠标移到这一行上</div>
+        <div class="rowdemo">每一行都会亮起左侧竖条</div>
+      </div>
+    </div>
+
+    <!-- 14 -->
+    <div class="demo">
+      <div class="what"><b>14. 弹窗弹入</b><span>0.28s 从下方 16px 弹起</span></div>
+      <div class="stage">
+        <div style="width:100%">
+          <div class="modaldemo" id="modalDemo">这是一个弹窗，打开时会从下方弹上来。</div>
+          <button class="act" style="margin-top:8px" data-replay="modalDemo">重播</button>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <p class="hint" style="margin-top:28px">
+    还有 <b>20 多个</b>细项没单独列：输入框聚焦光晕、模态背板模糊、chip 数字上跳、
+    侧栏活跃光条、主 Agent 环绕光、状态文字辉光、头像外圈光环、行悬停右移……
+    它们都发生在具体交互的瞬间，静态陈列反而看不出效果。
+  </p>
+  <p class="hint">
+    如果这一页里某个效果你都看不出在动，那说明<b>系统开了「减少动画」</b>：
+    Windows 设置 → 辅助功能 → 视觉效果 → 动画效果。
+    代码里有 <code>prefers-reduced-motion</code> 兜底，会尊重这个开关。
+  </p>
+</div>
+
+<script>
+function replay(id) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.classList.remove("play");
+  void el.offsetWidth;          // 强制 reflow，让同名动画重播
+  el.classList.add("play");
+}
+
+// 重播按钮：改用 data-replay + 事件委托，替掉内联 onclick。
+// 本页由后端静态服务下发，与控制台共用 CSP script-src 'self'，内联 handler 会被拦。
+document.addEventListener("click", (e) => {
+  const btn = e.target && e.target.closest ? e.target.closest("[data-replay]") : null;
+  if (btn) replay(btn.dataset.replay);
+});
+</script>
+</body>
+</html>
