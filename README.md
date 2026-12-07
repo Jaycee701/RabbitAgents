@@ -183,18 +183,28 @@ Windows 下可双击 `check-ready.bat`。
   <img src="docs/ui/09-settings-policy.png" alt="策略设置" width="720" />
 </div>
 
-设置主 Agent：
+报告中心（列表、详情、重出模板）：
 
 <div align="center">
-  <img src="docs/ui/19-settings-master.png" alt="设置主 Agent" width="720" />
+  <img src="docs/ui/05-reports.png" alt="报告中心" width="720" />
 </div>
 
-### 2.6 响应式
-
-支持 1024px 等断点布局，窄屏下侧栏折叠、卡片重排。
+主 Agent 的任务流与分工研判：
 
 <div align="center">
-  <img src="docs/ui/13-responsive-1024.png" alt="响应式布局" width="720" />
+  <img src="docs/ui/19-settings-master.png" alt="任务流与分工" width="720" />
+</div>
+
+### 2.6 安全与攻击面
+
+范围校验、审批与风险分级；攻击面参考视图按类别给出「测 / 不测 + 原因」。
+
+<div align="center">
+  <img src="docs/ui/08-security.png" alt="安全与授权" width="720" />
+</div>
+
+<div align="center">
+  <img src="docs/ui/13-responsive-1024.png" alt="攻击面参考视图" width="720" />
 </div>
 
 ---
