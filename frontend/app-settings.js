@@ -3,8 +3,10 @@
 "use strict";
 async function renderSecurity() {
   const gen = ++renderGen;
-  const [{ approvals, pending }, { audit }, { settings }] = await Promise.all([
+  const [{ approvals, pending }, { audit }, { settings }, verdictData] = await Promise.all([
     api("/api/approvals"), api("/api/audit?limit=80"), api("/api/settings"),
+    // 复核裁决是「为什么这次没拦」的唯一证据；接口不可用时降级为空，不影响审批主流程
+    api("/api/verdicts?limit=20").catch(() => ({ verdicts: [], stats: {} })),
   ]);
   if (staleRender(gen)) return;
   STATE.approvals = approvals;
@@ -34,6 +36,22 @@ async function renderSecurity() {
     <tr><td class="mono muted">${hhmmss(a.ts)}</td><td>${esc(a.actor)}</td><td class="mono">${esc(a.action)}</td>
     <td class="trunc muted mono">${esc(a.target)}</td></tr>`).join("");
 
+  const verdicts = (verdictData && verdictData.verdicts) || [];
+  const vStats = (verdictData && verdictData.stats) || {};
+  const verdictHtml = verdicts.length ? verdicts.map((v) => `
+    <tr ${actAttr("openVerdictModal", [v.id])} style="cursor:pointer">
+      <td class="mono muted">${hhmmss(v.created_at)}</td>
+      <td>${(() => {
+        // decision: allow / ask / deny → 绿 / 黄 / 红
+        const cls = v.decision === "deny" ? "err" : (v.decision === "ask" ? "warn" : "ok");
+        const label = v.decision === "deny" ? "拒绝" : (v.decision === "ask" ? "询问" : "放行");
+        return `<span class="tag ${cls}">${label}</span>`;
+      })()}</td>
+      <td class="mono trunc" style="max-width:180px">${esc(v.action || "-")}</td>
+      <td class="muted">${esc(v.agent_name || v.agent_id || "-")}</td>
+      <td class="trunc muted">${esc(v.comment || "-")}</td>
+    </tr>`).join("") : `<tr><td colspan="5" class="empty">还没有复核裁决记录（需先在设置里开启模型复核门）</td></tr>`;
+
   $("#view").innerHTML = `
     <div class="grid cols-4" style="margin-bottom:14px">
       <div class="card stat warn"><span class="k">待审批</span><span class="v">${pending.length}</span><span class="d">阻塞中的高风险动作</span></div>
@@ -58,8 +76,43 @@ async function renderSecurity() {
         <div class="card-head"><h3>审批历史</h3></div>
         <div class="table-wrap"><table><thead><tr><th>时间</th><th>动作</th><th>结果</th><th>原因</th><th>处理人</th></tr></thead>
         <tbody>${histHtml || `<tr><td colspan="5" class="empty">暂无</td></tr>`}</tbody></table></div>
+        <div class="card-head" style="margin-top:12px;border-top:0.5px solid var(--line)">
+          <h3>模型复核裁决</h3>
+          <span class="sub">放行 ${vStats.allow || 0} · 询问 ${vStats.ask || 0} · 拒绝 ${vStats.deny || 0}</span></div>
+        <div class="table-wrap" style="max-height:320px;overflow-y:auto"><table>
+          <thead><tr><th>时间</th><th>结论</th><th>动作</th><th>Agent</th><th>说明</th></tr></thead>
+          <tbody>${verdictHtml}</tbody></table></div>
       </div>
     </div>`;
+}
+
+/* 复核裁决详情：把实际送给模型的输入原文展开，人才能核对「为什么这次没拦」。 */
+async function openVerdictModal(vid) {
+  if (!vid) return;
+  let v;
+  try {
+    v = await api(`/api/verdicts/${encodeURIComponent(vid)}`);
+  } catch (e) {
+    toast(`读取裁决失败：${e.message || e}`, "err");
+    return;
+  }
+  const cls = v.decision === "deny" ? "err" : (v.decision === "ask" ? "warn" : "ok");
+  const label = v.decision === "deny" ? "拒绝" : (v.decision === "ask" ? "询问" : "放行");
+  showModal(`
+    <div class="modal-head"><h2>复核裁决详情</h2>
+      <button class="x-btn" ${actAttr("closeModal")}>×</button></div>
+    <div class="modal-body">
+      <dl class="kv" style="margin-bottom:12px">
+        <dt>结论</dt><dd><span class="tag ${cls}">${label}</span></dd>
+        <dt>动作</dt><dd class="mono">${esc(v.action || "-")}</dd>
+        <dt>Agent</dt><dd>${esc(v.agent_name || v.agent_id || "-")}</dd>
+        <dt>时间</dt><dd class="muted">${esc(v.created_at || "-")}</dd>
+        <dt>输入指纹</dt><dd class="mono" style="font-size:11px;word-break:break-all">${esc(v.input_sha256 || "-")}</dd>
+        <dt>说明</dt><dd>${esc(v.comment || "-")}</dd>
+      </dl>
+      <div class="muted" style="font-size:11.5px;margin-bottom:6px">实际送给模型的输入（原文）</div>
+      <pre style="max-height:46vh;overflow:auto;white-space:pre-wrap;margin:0">${esc(v.input_text || "（无记录）")}</pre>
+    </div>`);
 }
 
 // ---------------- Reports ----------------
@@ -237,8 +290,10 @@ async function deleteReportSelected() {
 
 async function saveDefaultTemplate() {
   const value = $("#set-tpl").value;
-  await api("/api/settings", { method: "PUT", body: { "report.default_template": value } });
-  toast(`默认模板已切到「${$("#set-tpl").selectedOptions[0].textContent}」`);
+  try {
+    await api("/api/settings", { method: "PUT", body: { "report.default_template": value } });
+    toast(`默认模板已切到「${$("#set-tpl").selectedOptions[0].textContent}」`);
+  } catch (e) { toast(`切换失败：${e.message || e}`, "err"); }
 }
 
 // ---------------- Settings ----------------
@@ -469,10 +524,13 @@ async function applyDefaultRoe(pid) {
   }
 }
 
-/** 执行控制：目前只有「方案确认」一个开关，后续调度类开关都放这里。 */
+/** 执行控制：方案确认 + 零限制模式（agent.freedom）。 */
 function renderControlPane(pane) {
   const on = String((STATE.settings || {})["orchestrator.plan_confirm"] || "false")
     .toLowerCase() === "true";
+  // 零限制默认开：以前只能在设置里改字符串，“关不掉也开不回”——
+  // 想恢复完整策略得自己去 curl。现在给一个开关。
+  const freedom = freedomOn();
   pane.innerHTML = `
     <div class="card">
       <div class="card-head"><h3>方案确认</h3><span class="sub">对下一次规划生效</span></div>
@@ -487,7 +545,63 @@ function renderControlPane(pane) {
           → 才派发给各终端。避免方向不对还把 19 个任务跑完。
         </div>
       </div>
+    </div>
+    <div class="card" style="margin-top:14px;${freedom ? "border-color:#d97706" : ""}">
+      <div class="card-head"><h3>零限制模式</h3>
+        <span class="sub">${freedom ? "当前：开（平台不拦动作）" : "当前：关（完整安全策略）"}</span></div>
+      <div class="card-body">
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input id="set-agent-freedom" type="checkbox" ${freedom ? "checked" : ""}
+            ${actAttr("toggleAgentFreedom")} />
+          <span>不限制执行者：跳过工具黑名单 / 范围校验 / 限速 / 审批 / 技能包注入</span>
+        </label>
+        <div class="muted" style="font-size:11.5px;margin-top:8px;line-height:1.7">
+          <b>开启</b>（默认）：平台不拦截任何动作，授权边界改由任务里的 ROE 文本 + 审计承担；
+          技能包 / 方法论 playbook 也不注入上下文。<br>
+          <b>关闭</b>：恢复完整的两段式安全判定（范围校验、风险分级、逐项审批、限速），
+          并把技能包按能力注入任务上下文。改完对后续派发生效，已在跑的任务不受影响。
+        </div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-head"><h3>Webhook 接收状态</h3><span class="sub">外部系统（GitHub 等）推送入口</span></div>
+      <div class="card-body" id="webhookStatusBox">
+        <span class="muted" style="font-size:11.5px">正在读取…</span>
+      </div>
     </div>`;
+  // Webhook 状态不阻塞主面板渲染：接口不可用就只留一行说明。
+  api("/api/webhook/status").then((w) => {
+    const box = $("#webhookStatusBox");
+    if (!box || !w) return;
+    box.innerHTML = `<div class="row" style="gap:8px;flex-wrap:wrap">
+      <span class="tag ${w.enabled ? "ok" : "mute"}">${w.enabled ? "已启用" : "未启用"}</span>
+      <span class="tag ${w.externally_reachable ? "warn" : "mute"}">${w.externally_reachable ? "对外可达" : "仅本机"}</span>
+      <span class="muted" style="font-size:11.5px">请求头 ${esc(w.header || "X-Webhook-Token")} · 密钥至少 ${w.min_secret_len || 0} 位</span>
+    </div>
+    ${w.hint ? `<div class="muted" style="font-size:11.5px;margin-top:8px;line-height:1.7">${esc(w.hint)}</div>` : ""}`;
+  }).catch(() => {
+    const box = $("#webhookStatusBox");
+    if (box) box.innerHTML = `<span class="muted" style="font-size:11.5px">读取 Webhook 状态失败（后端可能未重启）</span>`;
+  });
+}
+
+/** 切换零限制模式（agent.freedom）。 */
+async function toggleAgentFreedom() {
+  const el = $("#set-agent-freedom");
+  if (!el) return;
+  const next = el.checked ? "true" : "false";
+  try {
+    await api("/api/settings", { method: "PUT", body: { "agent.freedom": next } });
+    if (STATE.settings) STATE.settings["agent.freedom"] = next;
+    toast(next === "true"
+      ? "已开启零限制模式：平台不再拦截动作"
+      : "已关闭零限制模式：范围校验 / 审批 / 限速 / 技能包注入已恢复",
+      next === "true" ? "warn" : "ok");
+    await renderSettings();
+  } catch (e) {
+    el.checked = !el.checked;   // 写失败就把开关拨回去，别让界面撒谎
+    toast(`切换失败：${e.message || e}`, "err");
+  }
 }
 
 async function renderPolicyPane(pane) {

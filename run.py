@@ -19,6 +19,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+# 控制台默认是 GBK：banner 里的「·」和「……」在部分 Windows 终端会直接
+# UnicodeEncodeError 把启动流程打断。统一按 UTF-8 输出，编不出的字符替换掉。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - 老版本 / 重定向到不支持的对象时忽略
+        pass
+
 from backend import api, config  # noqa: E402
 
 
@@ -81,8 +89,13 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001 - 自愈起不来不该拦住服务
         print(f"[!] MCP 自愈未启动：{type(exc).__name__}: {exc}")
     if not args.no_browser:
+        # 监听 0.0.0.0/:: 时浏览器要连回环地址：直接打开 http://0.0.0.0:8000
+        # 在 Windows 上是 ERR_ADDRESS_INVALID，用户以为服务没起来。
+        open_host = args.host
+        if open_host in ("0.0.0.0", "::", "[::]", ""):
+            open_host = "127.0.0.1"
         threading.Thread(
-            target=lambda: (time.sleep(0.9), webbrowser.open(f"http://{args.host}:{args.port}")),
+            target=lambda: (time.sleep(0.9), webbrowser.open(f"http://{open_host}:{args.port}")),
             daemon=True,
         ).start()
     try:

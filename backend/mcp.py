@@ -16,9 +16,11 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import queue
+import socket
 import subprocess
 import threading
 import time
@@ -57,6 +59,18 @@ _INTERPRETERS = {
 }
 _CODE_EXEC_ARGS = {"-c", "-e", "--eval", "--interactive", "-i", "--eval-file"}
 
+# stdio 子进程会继承这里声明的环境变量，而这些键本身就是「启动时执行脚本」的入口：
+# PYTHONSTARTUP / PYTHONPATH / NODE_OPTIONS / LD_PRELOAD 之类能直接把任意代码塞进
+# 一个正常可执行文件的生命周期里。允许它们等于让「登记 MCP Server」变成代码执行后门。
+DANGEROUS_ENV_KEYS = frozenset({
+    "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME", "PYTHONEXECUTABLE",
+    "NODE_OPTIONS", "NODE_PATH", "NODE_REPL_EXTERNAL_MODULE",
+    "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH", "RUBYOPT", "RUBYLIB",
+    "PERL5OPT", "PERL5LIB", "BASH_ENV", "ENV", "PROMPT_COMMAND",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH",
+})
+
 _ALLOWED_URL_SCHEMES = ("http", "https")
 
 
@@ -78,12 +92,42 @@ class McpError(RuntimeError):
     pass
 
 
+def _is_interpreter(basename: str) -> bool:
+    import re
+
+    if basename in _INTERPRETERS:
+        return True
+    return bool(re.match(
+        r"^(python|py|node|nodejs|ruby|perl|php|lua|deno|bun)(\d+(\.\d+)*)?(\.exe|\.cmd|\.bat)?$",
+        basename,
+    ))
+
+
+def _is_code_exec_arg(arg: str, basename: str) -> bool:
+    s = str(arg or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if low in _CODE_EXEC_ARGS or low in {"-r", "-p"}:
+        return True
+    if low.startswith(("--eval=", "--eval-file=")):
+        return True
+    if s.startswith("-") and not s.startswith("--"):
+        # 单短横线参数（如 -cimport / -ic / -e... / -r...）
+        if len(s) >= 2 and s[1].lower() in ("c", "e", "i", "r", "p"):
+            return True
+        if "perl" in basename and s[:2] == "-E":
+            return True
+    return False
+
+
 # ---------------- Server 登记 ----------------
 def parse_server(row: dict) -> dict:
     item = dict(row)
     item["headers"] = db.jloads(item.get("headers"), {})
     item["tools"] = db.jloads(item.get("tools"), [])
     item["args"] = db.jloads(item.get("args"), [])
+    item["env"] = db.jloads(item.get("env"), {})
     item["enabled"] = bool(item.get("enabled"))
     item["transport"] = item.get("transport") or ("stdio" if item.get("command") else "http")
     return item
@@ -108,24 +152,29 @@ def find_by_name(name: str) -> dict | None:
 
 def add_server(name: str, url: str, headers: dict | None = None,
                command: str = "", args: list[str] | None = None,
-               transport: str = "") -> dict:
+               transport: str = "", env: dict | None = None) -> dict:
     """登记 MCP Server。url 给了走 HTTP，command 给了走 stdio，二选一。"""
     name = (name or "").strip()
     url = (url or "").strip()
     command = (command or "").strip()
+    if headers is not None and not isinstance(headers, dict):
+        raise McpError("headers 必须是对象")
+    if env is not None and not isinstance(env, dict):
+        raise McpError("env 必须是对象")
     mode = (transport or ("stdio" if command else "http")).lower()
     if mode == "stdio":
         if not command:
             raise McpError("stdio 模式必须提供 command")
         basename = os.path.basename(command).strip().lower()
-        if basename in _SHELL_COMMANDS:
+        stem = basename.rsplit(".", 1)[0] if "." in basename else basename
+        if basename in _SHELL_COMMANDS or stem in _SHELL_COMMANDS:
             # 用 shell/系统工具当 MCP Server 没有意义，只能被用来执行任意命令
             raise McpError(f"不允许用 shell/系统工具启动 MCP Server：{basename}")
-        if basename in _INTERPRETERS:
+        if _is_interpreter(basename):
             # 解释器允许（python -m xxx / node server.js 是标准形态），
             # 但「代码执行类」参数一律拒绝 —— python -c "..." 就是任意命令执行。
             for arg in (args or []):
-                if str(arg).strip() in _CODE_EXEC_ARGS:
+                if _is_code_exec_arg(str(arg), basename):
                     raise McpError(
                         f"解释器 {basename} 不允许带代码执行参数 {arg}；"
                         "真正的 MCP Server 应以模块/脚本形态启动"
@@ -145,11 +194,18 @@ def add_server(name: str, url: str, headers: dict | None = None,
     if db.q1("SELECT id FROM mcp_servers WHERE name=?", (name,)):
         raise McpError(f"服务器名 {name} 已存在")
     server_id = db.new_id("ms")
+    clean_env = {str(k): str(v) for k, v in (env or {}).items() if str(k).strip()}
+    bad_keys = sorted(k for k in clean_env if k.strip().upper() in DANGEROUS_ENV_KEYS)
+    if bad_keys:
+        # stdio 子进程的环境变量本身就是代码执行入口：PYTHONSTARTUP / NODE_OPTIONS
+        # 之类会在启动时加载并执行任意脚本，等于把「登记一个 MCP Server」变成
+        # 「在平台进程里执行任意代码」。显式拒绝，不给「先配上再说」的机会。
+        raise McpError(f"禁止注入危险环境变量：{', '.join(bad_keys)}")
     db.insert(
         "INSERT INTO mcp_servers(id, name, url, headers, enabled, tools, last_status, created_at, "
-        "transport, command, args) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        "transport, command, args, env) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
         (server_id, name[:60], url, db.jdumps(headers or {}), 1, "[]", "未探测", db.now(),
-         mode, command[:500], db.jdumps([str(a) for a in (args or [])])),
+         mode, command[:500], db.jdumps([str(a) for a in (args or [])]), db.jdumps(clean_env)),
     )
     db.audit("operator", "mcp.add", server_id,
              {"name": name, "transport": mode, "url": url, "command": command})
@@ -217,7 +273,10 @@ def _stdio_env(declared: dict) -> dict:
         if val:
             keep[key] = val
     env = dict(keep)
-    env.update({str(k): str(v) for k, v in (declared or {}).items()})
+    env.update({
+        str(k): str(v) for k, v in (declared or {}).items()
+        if str(k).strip() and str(k).strip().upper() not in DANGEROUS_ENV_KEYS
+    })
     return env
 
 
@@ -287,11 +346,13 @@ class StdioSession:
             self._write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
             deadline = time.monotonic() + timeout
             while True:
+                if not self.alive():
+                    raise McpError(f"MCP 进程已退出（{self.name}）：{self.tail()}")
                 remain = deadline - time.monotonic()
                 if remain <= 0:
                     raise McpError(f"MCP 调用超时（{method}，{timeout}s）；进程输出：{self.tail()}")
                 try:
-                    line = self._q.get(timeout=remain)
+                    line = self._q.get(timeout=min(0.5, remain))
                 except queue.Empty:
                     continue
                 try:
@@ -306,7 +367,10 @@ class StdioSession:
                 return msg.get("result") or {}
 
     def notify(self, method: str, params: dict | None = None) -> None:
-        self._write({"jsonrpc": "2.0", "method": method, "params": params or {}})
+        # 与 request() 共享写入口：并发 notify 会把两行 JSON 绞在一起，
+        # server 端直接解析失败（表现为「MCP 进程返回怪东西」）。
+        with self._lock:
+            self._write({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     def close(self) -> None:
         try:
@@ -338,9 +402,10 @@ class SseSession:
         url = (server.get("url") or "").strip()
         if not url:
             raise McpError("SSE 服务器缺少 url")
-        self.base = url if url.endswith("/") else url + "/"
+        self.base = url
         self.server_id = server["id"]
         self.name = server.get("name") or url
+        self._headers = {str(k): str(v) for k, v in (server.get("headers") or {}).items()}
         self._endpoint = ""            # 形如 "?sessionId=xxx"
         self._ready = threading.Event()
         self._msgs: queue.Queue[dict] = queue.Queue()
@@ -350,25 +415,53 @@ class SseSession:
         self._err = ""
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self._resp: object | None = None
+        self._sock: socket.socket | None = None
         threading.Thread(target=self._pump, daemon=True).start()
         if not self._ready.wait(timeout=15):
             self.close()
             raise McpError(f"SSE 握手超时（{url}）：未收到 endpoint 事件")
 
     def _pump(self) -> None:
-        """持续读 SSE 流：endpoint 事件拿 POST 地址，message 事件分发给调用方。"""
+        """持续读 SSE 流：endpoint 事件拿 POST 地址，message 事件分发给调用方。
+
+        读超时必须短（1s）且可循环：以前用 `timeout=None` 阻塞在 readline() 上，
+        close() 关不掉一个已阻塞的读 —— 会话被丢弃、进程退出、甚至把服务端
+        shutdown 都会卡在里面（测试套里的 SSE 用例就是这么挂住的）。
+        """
         try:
-            req = urllib.request.Request(self.base, headers={
-                "Accept": "text/event-stream", "Cache-Control": "no-cache"})
-            with self._opener.open(req, timeout=TIMEOUT) as resp:
+            headers = {**self._headers, "Accept": "text/event-stream", "Cache-Control": "no-cache"}
+            req = urllib.request.Request(self.base, headers=headers)
+            with self._opener.open(req, timeout=max(5, min(30, TIMEOUT))) as resp:
                 self._resp = resp
+                # 握手完成后把底层 socket 改成 1s 短超时，反复 readline 轮询：
+                # 既能空转保活，也能在 close() 后 ≤1s 内退出线程。
+                sock = None
+                fp = getattr(resp, "fp", None)
+                raw = getattr(fp, "raw", None)
+                sock = getattr(raw, "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.settimeout(1.0)
+                    except OSError:
+                        sock = None
+                self._sock = sock
                 event = ""
-                for raw in resp:
-                    line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                    if line.startswith("event:"):
-                        event = line[6:].strip()
-                    elif line.startswith("data:"):
-                        data = line[5:].strip()
+                while self._alive:
+                    try:
+                        line = resp.readline()
+                    except (TimeoutError, socket.timeout):
+                        continue
+                    except (ValueError, OSError) as exc:
+                        if self._alive:
+                            self._err = f"{type(exc).__name__}: {exc}"
+                        break
+                    if not line:
+                        break
+                    text = line.decode("utf-8", "replace").rstrip("\r\n")
+                    if text.startswith("event:"):
+                        event = text[6:].strip()
+                    elif text.startswith("data:"):
+                        data = text[5:].strip()
                         if event == "endpoint" and data:
                             self._endpoint = data
                             self._ready.set()
@@ -382,6 +475,11 @@ class SseSession:
             self._err = f"{type(exc).__name__}: {exc}"
             self._alive = False
             self._ready.set()      # 别让握手方一直等
+        else:
+            if self._alive:
+                self._err = "SSE 流被服务端关闭"
+            self._alive = False
+            self._ready.set()
 
     def alive(self) -> bool:
         return self._alive and bool(self._endpoint)
@@ -390,11 +488,12 @@ class SseSession:
         if not self.alive():
             raise McpError(f"SSE 会话已断开（{self.name}）：{self._err or '无 endpoint'}")
         from urllib.parse import urljoin
-        url = urljoin(self.base, self._endpoint)
+        url = _check_http_url(urljoin(self.base, self._endpoint))
+        headers = {**self._headers, "Content-Type": "application/json",
+                   "Accept": "application/json, text/event-stream"}
         req = urllib.request.Request(
             url, data=json.dumps(obj, ensure_ascii=False).encode("utf-8"),
-            method="POST", headers={"Content-Type": "application/json",
-                                    "Accept": "application/json, text/event-stream"})
+            method="POST", headers=headers)
         try:
             with self._opener.open(req, timeout=TIMEOUT) as resp:
                 resp.read()          # 通常是 202 Accepted，响应体无关紧要
@@ -411,11 +510,16 @@ class SseSession:
             self._post({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}})
             deadline = time.monotonic() + timeout
             while True:
+                if not self.alive():
+                    raise McpError(f"SSE 会话已断开（{self.name}）：{self._err or '连接关闭'}")
                 remain = deadline - time.monotonic()
                 if remain <= 0:
+                    # 超时只说明这一次请求没回来；会话本身可能已经堵死（
+                    # 读线程卡住 / 服务端丢了 session）。剔除它，下次重连重建。
+                    close_session(self.server_id)
                     raise McpError(f"SSE 调用超时（{method}，{timeout}s）：{self._err or '无响应'}")
                 try:
-                    msg = self._msgs.get(timeout=remain)
+                    msg = self._msgs.get(timeout=min(0.5, remain))
                 except queue.Empty:
                     continue
                 if msg.get("id") != rid:
@@ -426,10 +530,20 @@ class SseSession:
                 return msg.get("result") or {}
 
     def notify(self, method: str, params: dict | None = None) -> None:
-        self._post({"jsonrpc": "2.0", "method": method, "params": params or {}})
+        with self._lock:
+            self._post({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
     def close(self) -> None:
         self._alive = False
+        self._ready.set()
+        # 先 shutdown 底层 socket，再关响应对象：只 resp.close() 不能叫醒
+        # 已经阻塞在 readline() 里的读线程（线程会泄漏到进程退出）。
+        sock = self._sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         try:
             if self._resp is not None:
                 self._resp.close()
@@ -446,6 +560,20 @@ def close_session(server_id: str) -> None:
         sess = _SESSIONS.pop(server_id, None)
     if sess:
         sess.close()
+
+
+def _close_all_sessions() -> None:
+    """进程退出时收尾：不关会话就会留下一批孤儿 stdio 子进程 / 挂住的 SSE 线程。"""
+    try:
+        with _SESS_LOCK:
+            ids = list(_SESSIONS.keys())
+        for sid in ids:
+            close_session(sid)
+    except Exception:  # noqa: BLE001 - 退出路径不能抛
+        pass
+
+
+atexit.register(_close_all_sessions)
 
 def _sse_session(server: dict) -> SseSession:
     """取（或建）该 server 的常驻 SSE 会话；首次建连要等 endpoint 事件。"""
@@ -616,18 +744,49 @@ def call(capability: str, arguments: dict | None = None) -> dict:
 
     # 直调接口也必须过策略层：否则设置页的「试调用」就是一条绕过黑名单/限速的后门，
     # 模块头部宣称的「不存在外挂工具绕过策略的旁路」也就成了空话。
+    args_dict = arguments if isinstance(arguments, dict) else {}
+    target_val = str(args_dict.get("url") or args_dict.get("target") or args_dict.get("host") or "").strip()
+    ctx_info = traffic.current_context() if hasattr(traffic, "current_context") else {}
+    proj_id = str((ctx_info or {}).get("project_id") or "")
+    proj_targets: list[str] = []
+    if proj_id:
+        proj_row = db.q1("SELECT targets FROM projects WHERE id=?", (proj_id,))
+        proj_targets = db.jloads((proj_row or {}).get("targets"), []) if proj_row else []
     verdict = policy.check(
-        {"capability": capability, "risk": "active", "payload": {}, "id": "", "project_id": ""},
-        {"id": "", "targets": []},
+        {"capability": capability, "risk": "active",
+         "payload": {"target": target_val} if target_val else {},
+         "id": str((ctx_info or {}).get("task_id") or ""), "project_id": proj_id},
+        {"id": proj_id, "targets": proj_targets},
     )
-    if not verdict["allowed"]:
-        db.audit("operator", "mcp.call.denied", capability,
-                 {"server": server_name, "tool": tool, "reason": verdict["reason"]}, "warn")
-        raise McpError(f"被策略拒绝：{verdict['reason']}")
     if verdict.get("rate_limited"):
         db.audit("operator", "mcp.call.rate_limited", capability,
                  {"server": server_name, "tool": tool}, "warn")
         raise McpError(f"触发速率限制：{verdict['reason']}")
+    if not verdict["allowed"]:
+        db.audit("operator", "mcp.call.denied", capability,
+                 {"server": server_name, "tool": tool, "reason": verdict["reason"]}, "warn")
+        raise McpError(f"被策略拒绝：{verdict['reason']}")
+
+    # 项目上下文存在时再过一遍安全层（范围 / 风险分级 / 审批）。
+    # 只跑 policy.check 不够：那条链路不知道「目标在不在授权范围」——
+    # 设置页的「试调用」因此成了一条绕开范围校验的旁路。
+    if proj_id:
+        from . import security as security_mod
+
+        task_id = str((ctx_info or {}).get("task_id") or "")
+        approved = bool(task_id and security_mod.has_approved(proj_id, task_id))
+        sec = security_mod.evaluate(
+            {"capability": capability, "risk": "active",
+             "payload": {"target": target_val} if target_val else {},
+             "id": task_id, "project_id": proj_id},
+            {"id": proj_id, "targets": proj_targets},
+            approved=approved,
+            policy_checked=True,
+        )
+        if not sec.get("allowed"):
+            db.audit("operator", "mcp.call.denied", capability,
+                     {"server": server_name, "tool": tool, "reason": sec.get("reason")}, "warn")
+            raise McpError(f"被安全策略拒绝：{sec.get('reason')}")
     db.audit("operator", "mcp.call", capability, {"server": server_name, "tool": tool})
 
     started = time.perf_counter()

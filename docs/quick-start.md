@@ -7,11 +7,11 @@ python run.py --port 8123      # 换端口
 python run.py --no-browser     # 只起服务
 ```
 
-Windows 下两种启动方式：
+Windows 下三种启动方式（旧的 `一键开启.bat` / `一键关闭.bat` 已不再随仓库提供，统一收敛到下面三个入口）：
 
-- **双击 `一键开启.bat`**（带窗口）：探活平台（没跑就新窗口拉起并等就绪），然后在本窗口接管终端桥（r = 重启全部，q = 退出）。参数：`--bridges-only` 只起桥、`--platform-only` 只起平台，其余参数透传给桥。
-- **双击 `一键开启（无cmd黑框）.vbs`（全隐藏，不弹任何 cmd 框）**：平台用 `pythonw` 无窗口跑（仍会自动打开浏览器到控制台），桥以 headless 常驻（日志在 `data/logs/bridge-*.log`）。
-- **一键全停**：双击 `一键关闭.bat` —— 按 PID 文件 / 端口监听者定向停止平台与桥，绝不按进程名批量杀。
+- **双击 `RabbitAgents启动器.exe`**（推荐，图形化）：扫描本机 Agent → 一键启动平台 → 启动/停止终端桥。源码模式用 `start-launcher.bat`（需要 Python + PyQt5）。
+- **双击 `start-platform.bat`**（只起平台，不需要 PyQt5）：直接跑 `python run.py`，浏览器打开控制台；终端桥另用 `python tools/start_bridges.py` 起。
+- **一键全停**：`python tools/stop_all.py`（或在启动器里点「关闭平台与桥」）—— 按 PID 文件 / 端口监听者定向停止平台与桥，绝不按进程名批量杀。
 
 打开控制台 → 右上角「+ 新建项目」→ 点「填入演示目标」→ 创建并启动。
 演示目标是**控制台自己**（`http://127.0.0.1:8000`），会真实发起请求、真实扫端口，5 秒左右跑完 7 个任务并生成报告。
@@ -59,10 +59,10 @@ argv 全为固定字符串、不开 shell、cwd 固定、没有任何用户输�
 不会假装已接入。
 
 > **只允许一个平台实例**：Windows 的 `SO_REUSEADDR` 允许多个进程同时 LISTEN 8000，
-> 反复双击「一键开启」会起出好几个平台，请求随机落到旧进程（表现为「代码改了、
+> 反复双击启动器/`start-platform.bat` 会起出好几个平台，请求随机落到旧进程（表现为「代码改了、
 > 新接口还是 404」），多份调度器还会共用一个 SQLite 重复派单。`RabbitServer`
 > 已在 Windows 上关掉该行为，第二个实例会直接报端口占用；若已出现多个 LISTENING，
-> 用 `一键关闭.bat` 按 PID 全部停掉，再起一个即可。
+> 用 `python tools/stop_all.py` 按 PID 全部停掉，再起一个即可。
 
 ---
 

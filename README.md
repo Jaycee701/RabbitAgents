@@ -49,8 +49,8 @@ RabbitAgents 是一个多 Agent 协同办公平台：主 Agent 负责整体分�
 | 同上，但没有 PyQt5 | 双击 `start-platform.bat` | Web 界面，**零第三方依赖** |
 | 只有命令行 | `python run.py` | 等价于上一条 |
 
-> **为什么 `_internal/` 不在版本库里**：它是 PyInstaller onedir 的运行时依赖（93M，
-> 其中 76M 是 Qt）。提交进 git 会让每次打包产生数百个文件变动、仓库无限膨胀。
+> **为什么 `_internal/` 不在版本库里**：它是 PyInstaller onedir 的运行时依赖（自动裁剪
+> 无用 Qt 模块后仍约 50 MB）。提交进 git 会让每次打包产生数十个二进制文件变动、仓库膨胀。
 > 所以 exe 只随**打包好的文件夹 / 压缩包**分发；源码用户走 `start-launcher.bat`。
 
 `start-launcher.bat` 会依次尝试 `python` → `py -3` → `%LOCALAPPDATA%` 下的
@@ -93,7 +93,7 @@ GUI 启动中心（exe 或 `start-launcher.bat`）能做的事：
 #### 路径 B：控制台（等价，适合远程 / 无 GUI）
 
 1. 打开控制台 → **Agent 池 → 发现与接入** 面板（默认收起，点顶部「发现与接入」或面板右上角「▸ 展开」）
-2. 面板自动扫描本机已装的 CLI（`shutil.which` + 常见安装路径），逐项标出 **本机已装 / 未检测到 / 已接入 / 需适配**
+2. 面板与启动器共用同一套扫描口径（`PATH` + `.env` 自定义路径 + WinGet / Scoop / npm / pnpm / Bun / Volta 等常见安装目录，并自动过滤卸载残留的空壳 `.cmd`），逐项标出 **本机已装 / 未检测到 / 已接入 / 需适配**
 3. 已装的直接点「**接入项目**」→ 幂等写 `bridges.json`（临时文件 + `os.replace` 原子替换，保留原有字段）
    - 若已有同 provider 的手工终端，会先弹确认，避免两个 Worker 抢同一 CLI
 4. 点顶部「**重启桥**」→ 平台停掉现有看护进程，按 `bridges.json` 重新拉起全部终端
@@ -314,7 +314,7 @@ Windows 下可双击 `check-ready.bat`。
 
 `RabbitAgents启动器.exe` → 操作区「**探测新 CLI 并接入**」：
 
-- 从下拉选目录条目（OpenCode / OpenClaw / Hermes / Grok Build / MiniMax Code / Antigravity），或手填可执行文件
+- 从下拉选目录条目（OpenCode / OpenClaw / Hermes / Grok Build / MiniMax Code / Antigravity / Qwen Code / Aider），或手填任意目录外可执行文件
 - 点「开始探测」→ 显示置信度、探测依据、建议配置
 - 点「写入并接入」→ 直接写 `generic_providers.json` + `bridges.json`
 - 之后回主窗口点「2 安装终端表」或「4 启动桥服务」生效
@@ -332,7 +332,7 @@ Windows 下可双击 `check-ready.bat`。
 （`-p` / `--single` / `--print` / `--headless` 等），找到就作为固定参数；若输出仍含大量终端控制序列，
 会判定为 TUI 并提示你确认单轮模式。探测进程用 `CREATE_NO_WINDOW` 启动，不会在你屏幕上弹黑框。
 
-> 启动器里手填的 bin 若没有对应目录条目，会被拒绝写入——没有 id 就写不进终端表。这种情况走控制台接入，或先给目录加条目。
+> 启动器里手填目录外的可执行文件（例如 `aider`、`cursor-agent` 等）在探测成功后，同样可以直接点「写入并接入」——启动器会自动生成规范的 `provider_id` 并写入 `generic_providers.json` 与 `bridges.json`。
 
 ### 4.2 推送型 Agent（HTTP Adapter）
 
@@ -757,7 +757,7 @@ RabbitAgents/
 │   ├── jiejieskill/           # 完整技能包
 │   └── custom/                # 用户自定义（覆盖内置）
 ├── templates/                 # 报告模板
-├── tests/                     # 测试套件（77 文件 / 1412 用例）
+├── tests/                     # 测试套件（84 文件 / 1550 用例）
 ├── docs/                      # 补充文档与截图
 ├── output/ artifacts/ reports/ recon/   # 运行产物（首次启动自动创建）
 └── data/                      # 运行时数据（首次启动自动创建）
@@ -777,7 +777,7 @@ python -m unittest tests.test_agent_plan         # 单个模块
 python -m unittest tests.test_agent_plan.TestXXX.test_yyy  # 单个用例
 ```
 
-当前规模：**77 个测试文件 / 1412 个用例**，覆盖：
+当前规模：**84 个测试文件 / 1550 个用例**，覆盖：
 
 - 主 Agent 规划与拆解
 - 调度状态机与并发抢占

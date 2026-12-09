@@ -41,12 +41,18 @@
 """
 from __future__ import annotations
 
+import math
+
 # 各家的输入字段。顺序即优先级：同一个 provider 只会命中一个，但混着报时
 # 取最具体的（input_tokens 是 Anthropic 的原生名，prompt_tokens 是 OpenAI 口径）。
 _PROMPT_KEYS = ("input_tokens", "prompt_tokens", "promptTokenCount", "inputTokens", "prompt")
 _COMPLETION_KEYS = ("output_tokens", "completion_tokens", "candidatesTokenCount",
                     "outputTokens", "completion", "output")
 _TOTAL_KEYS = ("total_tokens", "totalTokenCount", "totalTokens", "total")
+# 平铺在 result["data"] 上时只认带 token 语义的键，防止普通业务字段 data.total / data.output 被误计为 token
+_STRICT_PROMPT_KEYS = ("input_tokens", "prompt_tokens", "promptTokenCount", "inputTokens")
+_STRICT_COMPLETION_KEYS = ("output_tokens", "completion_tokens", "candidatesTokenCount", "outputTokens")
+_STRICT_TOTAL_KEYS = ("total_tokens", "totalTokenCount", "totalTokens")
 _COST_KEYS = ("cost_usd", "total_cost_usd", "cost", "costUSD")
 # Anthropic 专有：出现即说明缓存不含在 input_tokens 里
 _CACHE_READ_KEYS = ("cache_read_input_tokens", "cacheReadInputTokens")
@@ -61,6 +67,8 @@ def _num(value) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, (int, float)):
+        if not math.isfinite(value):
+            return None
         return max(0, int(value))
     if isinstance(value, str):
         # 去掉千分位逗号：个别 CLI / 日志会把 1000000 写成 "1,000,000"。
@@ -83,7 +91,7 @@ def _pick(raw: dict, keys: tuple[str, ...]) -> int | None:
     return None
 
 
-def normalize(raw) -> dict | None:
+def normalize(raw, strict_keys: bool = False) -> dict | None:
     """把一个 usage 字典归一。认不出任何 token 字段就返回 None。
 
     返回的 dict 里 ``total`` 一定是可用的整数，其余可能为 0。
@@ -91,9 +99,9 @@ def normalize(raw) -> dict | None:
     if not isinstance(raw, dict) or not raw:
         return None
 
-    prompt = _pick(raw, _PROMPT_KEYS)
-    completion = _pick(raw, _COMPLETION_KEYS)
-    total_given = _pick(raw, _TOTAL_KEYS)
+    prompt = _pick(raw, _STRICT_PROMPT_KEYS if strict_keys else _PROMPT_KEYS)
+    completion = _pick(raw, _STRICT_COMPLETION_KEYS if strict_keys else _COMPLETION_KEYS)
+    total_given = _pick(raw, _STRICT_TOTAL_KEYS if strict_keys else _TOTAL_KEYS)
 
     # 三个数一个都没有 → 这份「usage」里没有用量信息（不要拿它去算 0）
     if prompt is None and completion is None and total_given is None:
@@ -192,15 +200,15 @@ def from_result(result) -> dict | None:
     data = result.get("data") if isinstance(result.get("data"), dict) else {}
 
     candidates = [
-        result.get("usage"),
-        data.get("usage"),
-        data.get("token_usage"),
-        data.get("usage_stats"),
-        result.get("stats"),
-        data,
+        (result.get("usage"), False),
+        (data.get("usage"), False),
+        (data.get("token_usage"), False),
+        (data.get("usage_stats"), False),
+        (result.get("stats"), False),
+        (data, True),
     ]
-    for cand in candidates:
-        got = normalize(cand) if isinstance(cand, dict) else None
+    for cand, strict in candidates:
+        got = normalize(cand, strict_keys=strict) if isinstance(cand, dict) else None
         if got:
             return got
 

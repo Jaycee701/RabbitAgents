@@ -112,6 +112,8 @@ def next_round_decision(project_id: str, ok: int, failed: int) -> dict | None:
         return None
     if not db.setting_bool("loop.auto_continue", True):
         return None
+    if db.setting_bool(f"loop.done:{project_id}", False):
+        return None
     try:
         max_rounds = max(1, int(db.get_setting("loop.max_rounds", "2") or 2))
     except (TypeError, ValueError):

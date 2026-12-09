@@ -516,8 +516,7 @@ function renderFindings(items) {
               ${settle("✕ 判不成立", "rejected", "danger")}</div>`;
           })()}
         </div>` : ""}
-      </div>
-    </div>`;
+      </div>`;
   }).join("")}</div>`;
 }
 
@@ -554,8 +553,12 @@ function renderPayloads(list) {
 // 资产视图的重绘分流：全页（左侧栏 #/assets）时重画整页，否则还是弹窗。
 // 项目里的弹窗入口保持原样 —— 两种形态共用同一份 STATE.ASSETVIEW 状态。
 function refreshAssetsView() {
-  if (typeof STATE !== "undefined" && STATE.route === "assets") renderAssets();
-  else renderAssetsModal();
+  if (typeof STATE !== "undefined" && STATE.route === "assets") {
+    if (STATE.ASSETVIEW && STATE.ASSETVIEW.data) paintAssetsPage();
+    else renderAssets();
+  } else {
+    renderAssetsModal();
+  }
 }
 function assetTab(tab) {
   STATE.ASSETVIEW.tab = ["findings", "payloads"].includes(tab) ? tab : "assets";
@@ -596,8 +599,16 @@ async function findingVerdict(fid, verdict) {
     });
     toast(verdict === "verified" ? "已标记为已验证"
       : verdict === "rejected" ? "已标记为判不成立" : "已重置为待验证", "ok");
-    if (STATE.ASSET_PICK_PID) await loadAssetsIntoView(STATE.ASSET_PICK_PID);
-    else renderAssetRows();
+    if (STATE.route === "assets" && STATE.ASSET_PICK_PID) {
+      // 全页形态：只重读数据，不重建左侧栏以外的内容
+      await loadAssetsIntoView(STATE.ASSET_PICK_PID, { soft: true });
+    } else if (STATE.ASSET_PICK_PID) {
+      // 从项目页的弹窗进来的：只刷弹窗数据，绝不能写 #view
+      // （以前这里直接 renderAssetRows()，但那段 DOM 在弹窗里，#view 被整页盖掉）。
+      await reloadAssetsModal(STATE.ASSET_PICK_PID);
+    } else {
+      renderAssetRows();
+    }
   } catch (e) {
     toast(`裁决失败：${e.message}`, "err");
   }
@@ -609,10 +620,12 @@ async function findingVerdict(fid, verdict) {
 STATE.ASSET_PICK_PID = "";       // 记住上次选的项目，SSE 重绘不跳回第一个
 let _assetsGen = 0;            // 竞态闸门：切项目时丢弃旧请求
 
-async function loadAssetsIntoView(pid) {
+async function loadAssetsIntoView(pid, opts = {}) {
   const gen = ++_assetsGen;
   const box = $("#view");
-  if (box) box.innerHTML = `<div class="card"><div class="empty">正在读取项目资产…</div></div>`;
+  const prev = STATE.ASSETVIEW || {};
+  // soft（SSE 刷新）时不清空 #view：清空会白闪一下，还会把筛选词/展开行/滚动位弄丢。
+  if (box && !opts.soft) box.innerHTML = `<div class="card"><div class="empty">正在读取项目资产…</div></div>`;
   let data = { assets: [], coverage: {}, findings: [], payloads: [] };
   try {
     const [a, f, p, v] = await Promise.all([
@@ -636,9 +649,73 @@ async function loadAssetsIntoView(pid) {
     return;
   }
   if (gen !== _assetsGen) return;    // 用户已切到别的项目，丢弃旧响应
-  STATE.ASSETVIEW = { pid, tab: (STATE.ASSETVIEW && STATE.ASSETVIEW.tab) || "assets",
-                kind: "", q: "", open: {}, data };
+  // 同项目刷新保留筛选/标签/展开；切项目才重置（且 soft 刷新不丢滚动）。
+  const sameProject = prev.pid === pid;
+  const scrollTop = opts.soft && box ? box.scrollTop : 0;
+  STATE.ASSETVIEW = {
+    pid,
+    tab: sameProject && prev.tab ? prev.tab : "assets",
+    kind: sameProject ? (prev.kind || "") : "",
+    q: sameProject ? (prev.q || "") : "",
+    open: sameProject ? (prev.open || {}) : {},
+    data,
+  };
   paintAssetsPage();
+  const after = $("#view");
+  if (opts.soft && after) after.scrollTop = scrollTop;
+}
+
+/** 弹窗形态的数据重读：只换弹窗内容，不碰 #view。 */
+async function reloadAssetsModal(pid) {
+  const prev = STATE.ASSETVIEW || {};
+  let data = null;
+  try {
+    const [a, f, p, v] = await Promise.all([
+      api(`/api/projects/${encodeURIComponent(pid)}/assets?limit=500`),
+      api(`/api/projects/${encodeURIComponent(pid)}/findings`).catch(() => ({ findings: [] })),
+      api("/api/payloads?limit=100").catch(() => ({ payloads: [] })),
+      api(`/api/findings/verify-stats?project_id=${encodeURIComponent(pid)}`)
+        .catch(() => ({ stats: null })),
+    ]);
+    data = {
+      assets: a.assets || [], coverage: a.coverage || {},
+      findings: (f && f.findings) || [],
+      payloads: (p && p.payloads) || [],
+      verify: (v && v.stats) || null,
+    };
+  } catch (e) {
+    toast(`刷新发现失败：${e.message || e}`, "err");
+    return;
+  }
+  STATE.ASSETVIEW = {
+    pid,
+    tab: prev.tab || "assets",
+    kind: prev.kind || "",
+    q: prev.q || "",
+    open: prev.open || {},
+    data,
+  };
+  // 弹窗开着就重画弹窗；否则只刷列表行。
+  if ($("#modal") && $("#assetList")) renderAssetsModal();
+  else renderAssetRows();
+}
+
+/* 补派复核：老数据（存量的 open/verifying 发现）以前永远不会被派复核任务，
+   闭环对它们等于不存在。这里手动触发一次（后端每组来源任务只派一次）。 */
+async function verifyBackfill() {
+  const pid = STATE.ASSET_PICK_PID || (STATE.project && STATE.project.id) || "";
+  if (!pid) { toast("先选一个项目", "warn"); return; }
+  try {
+    const r = await api(`/api/projects/${encodeURIComponent(pid)}/verify-backfill`, {
+      method: "POST", body: {},
+    });
+    const created = Number((r && (r.created || r.tasks || r.queued)) || 0);
+    toast(created > 0 ? `已补派 ${created} 个复核任务` : "没有需要补派的发现", created > 0 ? "ok" : "warn");
+    if (STATE.route === "assets") await loadAssetsIntoView(pid, { soft: true });
+    else refresh(true);
+  } catch (e) {
+    toast(`补派失败：${e.message || e}`, "err");
+  }
 }
 
 function paintAssetsPage() {
@@ -667,6 +744,8 @@ function paintAssetsPage() {
         <span style="font-size:12px;color:var(--text-2)">${label.replace(/\*\*/g, "")}</span>
         <div class="spacer"></div>
         <div class="verify-meter"><i style="width:${pct}%"></i></div>
+        ${un > 0 ? `<button class="btn small primary" ${actAttr("verifyBackfill")}
+          title="为存量待验发现补派复核任务（老数据之前永远不会派）">补派复核 ${un} 条</button>` : ""}
       </div>
     </div>`;
   })();
@@ -887,6 +966,10 @@ function morphNode(oldNode, newNode) {
       oldNode.setAttribute(a.name, a.value);
     }
   }
+  if (oldNode.tagName === "INPUT" && oldNode.type === "checkbox") {
+    const wantChecked = newNode.hasAttribute("checked");
+    if (oldNode.checked !== wantChecked) oldNode.checked = wantChecked;
+  }
 
   const oc = Array.from(oldNode.childNodes);
   const nc = Array.from(newNode.childNodes);
@@ -916,8 +999,9 @@ function morphChildren(oldParent, newParent) {
 // 表现就是「下发/完成的新任务不显示，得手动刷新」—— 这里用签名兜底。
 STATE.lastBoardSig = "";
 
-function boardSig(nodes, groupKeys, hasFail) {
-  return nodes.map((n) => n.id).join(",") + "|" + groupKeys.join("␟") + "|" + (hasFail ? "1" : "0");
+function boardSig(nodes, groupKeys, hasFail, awaitingConfirm = false) {
+  return nodes.map((n) => n.id).join(",") + "|" + groupKeys.join("␟")
+    + "|" + (hasFail ? "1" : "0") + "|" + (awaitingConfirm ? "1" : "0");
 }
 
 // ---- 主 Agent 的任务分析与分工研判（2026-11-12 重构新增）----

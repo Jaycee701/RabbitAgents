@@ -10,12 +10,14 @@ lead 任务在执行中通过 create_child_task 动态派生子任务；子任�
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
 from . import assets
 from . import artifacts as artifacts_mod
@@ -74,6 +76,37 @@ def _prefer_deadline(seconds: int | None = None) -> str:
     return (datetime.now(timezone.utc).astimezone()
             + timedelta(seconds=span)).isoformat(timespec="milliseconds")
 
+_FINDINGS_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]+?)```")
+
+
+def _strip_findings_fence(text: str, has_findings: bool = False) -> str:
+    """剥离上游产出中已结构化提取的 findings JSON 代码块，避免双倍传输。
+
+    结构化 findings 已通过 `upstream[i]["findings"]` 单独送达下游；若正文里再保留同一份
+    JSON 代码块，不仅重复消耗输入 token，还会占满 `_trim_upstream` 的尾部 1200 字预算。
+    仅当代码块是合法 JSON 对象且包含 `findings` 列表（空列表或已提取列表）时剥离，
+    正文中的普通命令/配置/响应示例块原样保留。
+    """
+    s = str(text or "")
+    if "findings" not in s or "```" not in s:
+        return s
+
+    def _repl(m: re.Match) -> str:
+        raw = m.group(1).strip()
+        if "findings" not in raw or not raw.startswith("{"):
+            return m.group(0)
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return m.group(0)
+        if isinstance(obj, dict) and isinstance(obj.get("findings"), list):
+            if not obj["findings"] or has_findings:
+                return ""
+        return m.group(0)
+
+    return _FINDINGS_FENCE_RE.sub(_repl, s).rstrip()
+
+
 def _trim_upstream(text: str, head: int = 3200, tail: int = 1200) -> str:
     """截断上游产出再喂给下游。
 
@@ -92,6 +125,62 @@ def _trim_upstream(text: str, head: int = 3200, tail: int = 1200) -> str:
         + f"\n\n…（中间省略 {len(s) - head - tail} 字符，完整产出见任务详情）…\n\n"
         + s[-tail:]
     )
+
+
+# 上游 output_data 里这些键是「过程/冗余」：一个任务的 steps 动辄上千行，
+# findings 已经单独送到 upstream[i]["findings"]，raw/usage 与下游无关。
+# 以前 data 原样搭进上下文，等于把同一条链路的数据重复投喂 N 次（扇出即 N 倍）。
+_UPSTREAM_DROP_KEYS = frozenset({
+    "steps", "prompt_sent", "prompt", "findings", "raw", "usage", "artifacts",
+    "stderr", "stdout", "trace", "traces", "events",
+})
+
+
+def _trim_upstream_data(data: Any, max_bytes: int = 2048) -> dict:
+    """把上游结构化产出压到可接受体积，再随上下文送下去。
+
+    只保留「结论型」字段；单条超长字符串截到 300 字、长列表只留前 8 条、嵌套
+    dict 只留浅层。总预算（UTF-8 字节）超过 max_bytes 就整段丢尾部并标记
+    `_trimmed`，而不是把一个 200KB 的 data 塞进每个下游任务的提示词里。
+    """
+    if not isinstance(data, dict):
+        return {}
+
+    def _shrink(value: Any, depth: int = 0) -> Any:
+        if isinstance(value, str):
+            return value if len(value) <= 300 else value[:300] + "…"
+        if isinstance(value, (int, float, bool)) or value is None:
+            return value
+        if isinstance(value, dict):
+            if depth >= 1:
+                return {k: _shrink(v, depth + 1) for k, v in list(value.items())[:6]
+                        if str(k) not in _UPSTREAM_DROP_KEYS}
+            return {k: _shrink(v, depth + 1) for k, v in value.items()
+                    if str(k) not in _UPSTREAM_DROP_KEYS}
+        if isinstance(value, (list, tuple)):
+            return [_shrink(v, depth + 1) for v in list(value)[:8]]
+        return str(value)[:120]
+
+    cleaned = {str(k): _shrink(v) for k, v in data.items() if str(k) not in _UPSTREAM_DROP_KEYS}
+    try:
+        raw = db.jdumps(cleaned).encode("utf-8")
+    except (TypeError, ValueError):
+        return {}
+    if len(raw) <= max_bytes:
+        return cleaned
+    out: dict[str, Any] = {}
+    used = 2  # 预留 {} 的体积
+    for key, value in cleaned.items():
+        try:
+            size = len(db.jdumps({key: value}).encode("utf-8"))
+        except (TypeError, ValueError):
+            continue
+        if used + size > max_bytes:
+            continue
+        out[key] = value
+        used += size
+    out["_trimmed"] = True
+    return out
 
 
 # 分支回传语义：
@@ -158,6 +247,7 @@ class Orchestrator:
         self._executor_size = 0
         self._scheduler: threading.Thread | None = None
         self._running = False
+        self._tick_lock = threading.Lock()
         self._inflight: set[str] = set()
         self._tried: dict[str, list[str]] = {}
         self._none_events: dict[str, float] = {}
@@ -183,8 +273,10 @@ class Orchestrator:
         # 持锁：与 start() 的竞态（shutdown 后 start 复活已停实例）靠这把锁收口。
         with _LOCK:
             self._running = False
-        if self._executor:
-            self._executor.shutdown(wait=False, cancel_futures=True)
+            executor = self._executor
+            self._executor = None
+            if executor:
+                executor.shutdown(wait=False, cancel_futures=True)
 
     @property
     def inflight(self) -> int:
@@ -248,6 +340,8 @@ class Orchestrator:
         )
         if claimed != 1:
             raise RuntimeError("项目已被并发启动，正在规划或运行中，请刷新后查看")
+        # 清除上轮探索循环状态（重启动项目时允许重新走满轮次）
+        db.x("DELETE FROM settings WHERE key IN (?, ?)", (f"loop.round:{project_id}", f"loop.done:{project_id}"))
         bus.publish(
             "project.started",
             f"项目启动：{project['name']}",
@@ -301,13 +395,20 @@ class Orchestrator:
             "SELECT id FROM tasks WHERE project_id=? AND status NOT IN ('Completed','Failed','Cancelled')",
             (project_id,),
         )
-        for row in rows:
-            db.x("UPDATE tasks SET status='Cancelled', updated_at=? WHERE id=?", (db.now(), row["id"]))
-        reason = str(reason or "").strip() or "未说明理由（平台内部取消）"
-        db.x(
-            "UPDATE projects SET status='Cancelled', paused_reason=?, updated_at=? WHERE id=?",
-            (reason[:500], db.now(), project_id),
-        )
+        with db.tx():
+            for row in rows:
+                db.x("UPDATE tasks SET status='Cancelled', updated_at=? WHERE id=?", (db.now(), row["id"]))
+                db.x(
+                    "UPDATE executions SET status='Interrupted', finished_at=?, error=? "
+                    "WHERE task_id=? AND status='Running'",
+                    (db.now(), f"项目被取消：{(reason or '')[:120]}", row["id"]),
+                )
+                self._inflight.discard(row["id"])
+            reason = str(reason or "").strip() or "未说明理由（平台内部取消）"
+            db.x(
+                "UPDATE projects SET status='Cancelled', paused_reason=?, updated_at=? WHERE id=?",
+                (reason[:500], db.now(), project_id),
+            )
         bus.publish("project.cancelled", f"项目已取消：{reason[:80]}",
                     project_id=project_id, actor=actor, level="warn")
         db.audit(actor, "project.cancel", project_id, {"tasks": len(rows), "reason": reason})
@@ -364,10 +465,13 @@ class Orchestrator:
                 db.x(f"DELETE FROM {table} WHERE task_id=?", (task_id,))
             db.x("DELETE FROM task_edges WHERE depends_on=?", (task_id,))
             db.x("DELETE FROM tasks WHERE id=?", (task_id,))
-            # 3) meta.children 里如果登记过这个任务，父任务也要摘掉，否则详情弹窗
-            #    会显示一个点不开的幽灵子任务。
-            if task.get("parent_id"):
-                parent = db.q1("SELECT id, meta FROM tasks WHERE id=?", (task["parent_id"],))
+            # 3) meta.children 里如果登记过这个任务，父任务也要摘掉（同时兼容 parent_id 与 parent_task），
+            #    否则详情弹窗显示幽灵子任务，或 lead 被已删子任务永久阻塞。
+            for pid_col in ("parent_id", "parent_task"):
+                parent_tid = task.get(pid_col)
+                if not parent_tid:
+                    continue
+                parent = db.q1("SELECT id, meta FROM tasks WHERE id=?", (parent_tid,))
                 if parent:
                     meta = db.jloads(parent.get("meta"), {}) or {}
                     kids = [c for c in (meta.get("children") or []) if c != task_id]
@@ -484,6 +588,14 @@ class Orchestrator:
             time.sleep(0.4)
 
     def tick(self) -> None:
+        if not self._tick_lock.acquire(blocking=False):
+            return
+        try:
+            self._tick_locked()
+        finally:
+            self._tick_lock.release()
+
+    def _tick_locked(self) -> None:
         self._orchestration_sweep()
         # 心跳清扫必须挂在 tick 上，不能只靠 claim/注册时顺带做
         # （workers.sweep_stale 原来只在两处惰性调用）。
@@ -521,6 +633,25 @@ class Orchestrator:
             except Exception as exc:  # noqa: BLE001
                 bus.publish("system.error", f"验证回收异常：{type(exc).__name__}",
                             actor="Verifier", level="warn")
+            # 经验库与审批记录的时教清扫：两件事原来都没有定时入口，
+            # 要么靠 API 偶然调到，要么永远不跑 —— 过期的经验会被当有效知识
+            # 注入任务上下文，过期审批也一直占着待审列表。
+            try:
+                expired_mem = memory.expire_stale()
+                if expired_mem:
+                    bus.publish("memory.expired", f"{expired_mem} 条过期经验已归档",
+                                actor="Rabbit Master", level="info")
+            except Exception as exc:  # noqa: BLE001
+                bus.publish("system.error", f"经验库清扫异常：{type(exc).__name__}",
+                            actor="Rabbit Master", level="warn")
+            try:
+                expired_appr = security.expire_old()
+                if expired_appr:
+                    bus.publish("approval.expired", f"{expired_appr} 条过期审批已失效",
+                                actor="operator", level="info")
+            except Exception as exc:  # noqa: BLE001
+                bus.publish("system.error", f"审批清扫异常：{type(exc).__name__}",
+                            actor="operator", level="warn")
 
         active = db.q("SELECT * FROM projects WHERE status IN ('Planning','Running','Reviewing')")
         for project in active:
@@ -533,7 +664,8 @@ class Orchestrator:
             # 超时的执行线程可能一直卡在运行时里不返回；不在这里主动释放 inflight，
             # 任务会被永远挡在 `_dispatch` 的第一句（"已在飞行中"），项目永久 Running。
             self._inflight.discard(task["id"])
-            self._handle_failure(task, "执行超时", agent_id=task.get("agent_id") or "")
+            reason = str(task.get("_timeout_reason") or "执行超时")
+            self._handle_failure(task, reason, agent_id=task.get("agent_id") or "")
 
     def _reconcile_states(self) -> list[dict]:
         """状态对账：执行记录与任务状态互相打架时，把能自愈的那一方补齐。
@@ -702,7 +834,8 @@ class Orchestrator:
             if task["status"] != "Waiting Approval":
                 continue
             if security.has_approved(project_id, task["id"], task):
-                db.x("UPDATE tasks SET status='Ready', updated_at=? WHERE id=?", (db.now(), task["id"]))
+                db.x("UPDATE tasks SET status='Ready', updated_at=? WHERE id=? AND status='Waiting Approval'",
+                     (db.now(), task["id"]))
                 bus.publish(
                     "task.resumed",
                     f"审批通过，恢复执行：{task['title']}",
@@ -716,7 +849,7 @@ class Orchestrator:
             if state in ("rejected", "expired"):
                 reason = "审批被驳回" if state == "rejected" else "审批已过期，请重新发起"
                 db.x(
-                    "UPDATE tasks SET status='Failed', error=?, updated_at=? WHERE id=?",
+                    "UPDATE tasks SET status='Failed', error=?, updated_at=? WHERE id=? AND status='Waiting Approval'",
                     (reason, db.now(), task["id"]),
                 )
                 task["status"] = "Failed"
@@ -742,7 +875,7 @@ class Orchestrator:
             # 把下游救回来（decomposer.revive_after_success）。改文案时只剩一处。
             for task in blocked:
                 db.x(
-                    "UPDATE tasks SET status='Failed', error=?, updated_at=? WHERE id=?",
+                    "UPDATE tasks SET status='Failed', error=?, updated_at=? WHERE id=? AND status='Blocked'",
                     (decomposer.CASCADE_FAIL, db.now(), task["id"]),
                 )
                 task["status"] = "Failed"
@@ -792,7 +925,9 @@ class Orchestrator:
         # 项目应当停在 Planning —— 提前标 Running 会让界面显示"运行中"
         # 但任务列表是空的，看起来像卡死了。
         has_real_work = any(
-            not (db.jloads(t.get("meta"), {}) or {}).get("plan_phase") for t in tasks
+            not (db.jloads(t.get("meta"), {}) or {}).get("plan_phase")
+            and t.get("status") not in config.TERMINAL_STATES
+            for t in tasks
         )
         if has_real_work:
             db.x("UPDATE projects SET status='Running', updated_at=? WHERE id=? AND status='Planning'",
@@ -994,6 +1129,13 @@ class Orchestrator:
         output = str(result.get("output") or "")
         task_meta = db.jloads(task.get("meta"), {}) or {}
         plan_round = int(task_meta.get("round") or 1)
+        # 原子抢占规划执行记录，防止并发上报同一 planning execution 落库两批任务
+        claimed_exec = db.x(
+            "UPDATE executions SET status='Reviewing' WHERE id=? AND status='Running'",
+            (execution["id"],),
+        )
+        if claimed_exec != 1:
+            return {"ok": False, "error": "规划结果正在结算或已结束"}
         plan = (agent_plan.parse(output, roster, registry.list_agents(), allow_empty=plan_round >= 2)
                 if result.get("ok") is not False else None)
         latency = int(execution.get("latency_ms") or 0)
@@ -1030,6 +1172,7 @@ class Orchestrator:
             db.x("DELETE FROM task_edges WHERE task_id=? OR depends_on=?", (task["id"], task["id"]))
             db.x("DELETE FROM tasks WHERE id=?", (task["id"],))
             self._inflight.discard(task["id"])
+            db.set_setting(f"loop.done:{project['id']}", "1")
             db.x("UPDATE projects SET status='Running', updated_at=? WHERE id=? AND status='Planning'",
                  (db.now(), project["id"]))
             bus.publish(
@@ -1131,14 +1274,14 @@ class Orchestrator:
             fresh = db.load_task(task["id"])
             if not fresh or fresh["status"] not in ("Ready", "Blocked"):
                 return
-            # 预指派任务（目前就是规划任务）只能由被指派者 claim，
-            # 平台没有它的可推地址。进 push 路径只会得到一个假的「不可达」。
-            if (fresh.get("meta") or {}).get("preassigned"):
-                # 但「只能等」不等于「无限等」：主 Agent 的桥没起时，
-                # 规划任务会永远停在 Ready，项目也永远停在 Planning。
-                # 超过等待上限就降级到平台模板，别让用户对着一个不动的界面猜。
+            # 预指派任务只能由被指派者 claim，平台没有它的可推地址。
+            # 但 steer 任务如果当前主 Agent 是 http 型（没有 steer_skip_push），仍允许走正常 push 派发。
+            fresh_meta = fresh.get("meta") or {}
+            if fresh_meta.get("plan_phase"):
                 if self._plan_wait_expired(fresh):
                     self._handle_plan_failure(fresh, "主 Agent 长时间未领取拆解任务")
+                return
+            if fresh_meta.get("preassigned") and (fresh_meta.get("steer_skip_push") or not fresh_meta.get("steer")):
                 return
             # 编排 lead 正在等分支回传： Blocked 不是"可派发"，是"挂起"。
             # 没有这个守卫，tick 会把等待中的 lead 重复派发一遍，
@@ -1353,6 +1496,9 @@ class Orchestrator:
                 meta["is_branch"] = True
             if meta.get("children"):
                 meta["is_lead"] = True
+            if self._executor is None or not self._running:
+                # 调度器未起或已停止：在抢占 DB 之前直接返回，不残留 Assigned 与 _inflight
+                raise RuntimeError("调度器未启动，无法派发执行")
             execution_id = db.new_id("ex")
             # 原子抢占：先把任务从 Ready/Blocked 抢到 Assigned，再插执行记录。
             # 以前这里是无条件 UPDATE —— 在 SELECT 与 UPDATE 之间，拉取型 Worker
@@ -1384,11 +1530,11 @@ class Orchestrator:
             )
             fresh["agent_id"] = agent["id"]
             fresh["attempts"] = attempt
-            if self._executor is None:
-                # 调度器没起（测试/脚本直调路径）：任务停在 Assigned 无妨，
-                # tick 起来后会接手；显式报错好过 assert（-O 下断言会消失）。
-                raise RuntimeError("调度器未启动，无法派发执行")
-            self._executor.submit(self._execute, dict(fresh), dict(agent), execution_id, dict(project))
+            try:
+                self._executor.submit(self._execute, dict(fresh), dict(agent), execution_id, dict(project))
+            except Exception:
+                self._inflight.discard(fresh["id"])
+                raise
 
     # -------- 执行 --------
     def _branch_roster(self, exclude_agent_id: str = "") -> list[dict]:
@@ -1434,13 +1580,18 @@ class Orchestrator:
             if not parent or parent["status"] != "Completed":
                 continue
             data = db.jloads(parent.get("output_data"), {})
+            item_findings = (data or {}).get("findings") or []
+            raw_output = _strip_findings_fence(
+                parent.get("output") or "",
+                has_findings=bool(item_findings),
+            )
             upstream.append(
                 {
                     "title": parent["title"],
                     "capability": parent.get("capability"),
-                    "output": _trim_upstream(parent.get("output") or ""),
-                    "data": data,
-                    "findings": (data or {}).get("findings") or [],
+                    "output": _trim_upstream(raw_output),
+                    "data": _trim_upstream_data(data),
+                    "findings": item_findings,
                     "deliverable": parent.get("deliverable") or "",
                 }
             )
@@ -1463,6 +1614,23 @@ class Orchestrator:
         for extra_key in ("plan_analysis", "agent_assessment", "match_reason"):
             if plan_payload.get(extra_key):
                 context[extra_key] = plan_payload[extra_key]
+        # 主 Agent 的分析产物是「给人看的长文」：原样塞进每个任务的上下文会让
+        # 几十个子任务各背一份全量分析。保留分析结论（截到 1500 字）；
+        # 能力研判超过 1600 字节时只留 name/assessment（去掉长 sources）。
+        if isinstance(context.get("plan_analysis"), str):
+            context["plan_analysis"] = context["plan_analysis"][:1500]
+        assessment = context.get("agent_assessment")
+        if isinstance(assessment, list):
+            try:
+                oversized = len(db.jdumps(assessment)) > 1600
+            except (TypeError, ValueError):
+                oversized = True
+            if oversized:
+                context["agent_assessment"] = [
+                    {"name": str(x.get("name") or ""),
+                     "assessment": str(x.get("assessment") or "")[:160]}
+                    for x in assessment[:12] if isinstance(x, dict)
+                ]
         # ---- 相关过程线索----
         # 上游产出只覆盖「显式依赖的那几条任务」。但很多有价值的观察
         # （某个报错、某段响应、某个隐藏参数）出现在**别的**任务的执行过程里，
@@ -1602,12 +1770,16 @@ class Orchestrator:
             for item in child_results:
                 status = item.get("status") or "unknown"
                 lines.append(f"### 分支「{item.get('title')}」—— {status}")
-                body = str(item.get("output") or "").strip()
+                branch_findings = item.get("findings") or []
+                body = _strip_findings_fence(
+                    str(item.get("output") or "").strip(),
+                    has_findings=bool(branch_findings),
+                ).strip()
                 if item.get("error"):
                     lines.append(f"失败原因：{item['error']}")
                 lines.append(body or "（无输出）")
                 lines.append("")
-                for finding in item.get("findings") or []:
+                for finding in branch_findings:
                     if isinstance(finding, dict):
                         child_findings.append({**finding, "task": f"分支「{item.get('title')}」"})
             upstream.insert(0, {
@@ -1754,7 +1926,9 @@ class Orchestrator:
         try:
             out_text = str(result.get("output") or "")
             if out_text and artifacts_mod.looks_like_pointer(out_text):
-                merged, used = artifacts_mod.ingest(out_text)
+                ws_root = config.DATA_DIR / "workspaces" / str(task.get("project_id") or "")
+                ingest_root = ws_root if ws_root.is_dir() else None
+                merged, used = artifacts_mod.ingest(out_text, root=ingest_root)
                 if used:
                     result["output"] = merged
                     data = result.get("data")
@@ -1781,11 +1955,9 @@ class Orchestrator:
         pending_children = self._pending_children({**task, "meta": meta_now})
         is_orchestrator = bool(meta_now.get("is_lead") or meta_now.get("is_branch")
                                or meta_now.get("children") or task.get("parent_task"))
-        if pending_children or (is_orchestrator and not meta_now.get("children_results")):
-            # 分支（is_branch）自己跑完但没有待等子任务时，不该被挂起，
-            # 只有"确实还有未完成分支"或"已回传但还没汇总过"的 lead 才延迟。
-            if pending_children:
-                return self._defer_for_children(task, agent, execution_id, result, verdict, pending_children)
+        if pending_children or (is_orchestrator and meta_now.get("children") and not meta_now.get("children_results")):
+            # 分支全部已结束但 lead 本身刚返回、还没收到回传 → 同样先挂 Blocked 让 sweep 立刻回传
+            return self._defer_for_children(task, agent, execution_id, result, verdict, pending_children)
         cost_ms = int(result.get("latency_ms") or latency or 0)
         # ---- findings 归一化（结构化契约唯一入口）----
         # 外部 Agent 的发现可能出现在三个地方：result.findings（桥已解析）、
@@ -1818,7 +1990,16 @@ class Orchestrator:
         # 也没有可靠的证据聚合口径，攻击图/覆盖账本只能靠临时归并去猜。
         # 落进 findings 表后这些模块都读同一份真值，跨轮次跟踪才有地基。
         # 失败不影响任务完成 —— 台账是附带产物，不能反过来卡住主流程。
+        # 先记录原发现者 ID（ledger.record 会更新 agent_id），避免交叉验证失效
+        _pre_finders: dict[str, str] = {}
         if found:
+            for _f in found[:5]:
+                _r0 = db.q1(
+                    "SELECT id, agent_id FROM findings WHERE project_id=? AND dedup_key=?",
+                    (task["project_id"], ledger.dedup_key(_f.get("title"))),
+                )
+                if _r0:
+                    _pre_finders[_r0["id"]] = str(_r0.get("agent_id") or "")
             try:
                 ledger.record(
                     task["project_id"], task["id"], found,
@@ -1839,46 +2020,74 @@ class Orchestrator:
         # 派发侧不在这里做：`_auto_verify_findings` 早已负责「高危未复现 → 派生
         # vuln_probe 复核任务」，这里只补上**回写**——复核任务跑完后把结论
         # 落到 findings 上，形成 open → verifying → verified/rejected 的闭环。
+        _is_verify_task = False
         try:
             _tmeta = db.jloads(task.get("meta"), {}) or {}
             if _tmeta.get("auto_verify") or _tmeta.get("verify_of"):
-                _by = str(agent.get("name") or agent.get("id") or "")
+                _is_verify_task = True
+                _verifier_id = str(agent.get("id") or "")
+                _by = str(agent.get("name") or _verifier_id or "")
                 _verdict = str((output_data or {}).get("verdict") or "").strip()
+                _handled_ids: set[str] = set()
                 if _verdict in ("verified", "rejected"):
                     # a) 复核任务直接给了裁决：把它挂到本次涉及的每条发现上
                     for _f in (found or [])[:5]:
                         _row = db.q1(
-                            "SELECT id FROM findings WHERE project_id=? AND dedup_key=?",
+                            "SELECT id, agent_id FROM findings WHERE project_id=? AND dedup_key=?",
                             (task["project_id"], ledger.dedup_key(_f.get("title"))),
                         )
                         if _row:
+                            _orig_finder = _pre_finders.get(_row["id"]) or str(_row.get("agent_id") or "")
+                            if _verifier_id and _orig_finder == _verifier_id:
+                                continue
                             try:
                                 verify_mod.mark_verdict(
                                     _row["id"], _verdict, by=_by,
                                     note=str((output_data or {}).get("note") or "")[:800],
+                                    verifier_id=_verifier_id,
                                 )
+                                _handled_ids.add(_row["id"])
                             except ValueError:
                                 pass
                 else:
                     # b) 没给 verdict：按「复核后是否仍为 confirmed」推断
                     for _f in (found or [])[:5]:
                         _row = db.q1(
-                            "SELECT id, status FROM findings WHERE project_id=? AND dedup_key=?",
+                            "SELECT id, status, agent_id FROM findings WHERE project_id=? AND dedup_key=?",
                             (task["project_id"], ledger.dedup_key(_f.get("title"))),
                         )
                         if not _row or _row.get("status") != "verifying":
                             continue
+                        _orig_finder = _pre_finders.get(_row["id"]) or str(_row.get("agent_id") or "")
+                        if _verifier_id and _orig_finder == _verifier_id:
+                            continue
                         _v = "verified" if str(_f.get("confidence")) == "confirmed" else "rejected"
                         try:
                             verify_mod.mark_verdict(_row["id"], _v, by=_by,
-                                                    note="复核任务结论推断")
+                                                    note="复核任务结论推断",
+                                                    verifier_id=_verifier_id)
+                            _handled_ids.add(_row["id"])
                         except ValueError:
                             pass
-            # 复核任务跑完后，项目可能已经被门禁降级成 Partially Completed：
-            # 这时如果发现都终态了，应当重新评估收尾，否则项目永远停在
-            # 「差一条」的状态，报告也不会重出（2026-12-02 补）。
-            if _tmeta.get("auto_verify") or _tmeta.get("verify_of"):
-                self._refinalize_after_verify(task["project_id"])
+                # c) 若复核任务未产出 findings（例如未能复现），按 verify_task_id 兜底收口
+                if not _handled_ids:
+                    _attached = db.q(
+                        "SELECT id, agent_id FROM findings WHERE verify_task_id=? AND status='verifying'",
+                        (task["id"],),
+                    )
+                    _fallback_v = _verdict if _verdict in ("verified", "rejected") else "rejected"
+                    for _ar in _attached:
+                        _orig_finder = _pre_finders.get(_ar["id"]) or str(_ar.get("agent_id") or "")
+                        if _verifier_id and _orig_finder == _verifier_id:
+                            continue
+                        try:
+                            verify_mod.mark_verdict(
+                                _ar["id"], _fallback_v, by=_by,
+                                note=str((output_data or {}).get("note") or "复核未复现，判定不成立")[:800],
+                                verifier_id=_verifier_id,
+                            )
+                        except ValueError:
+                            pass
         except Exception as exc:  # noqa: BLE001 - 验证是兜底，失败不该让任务失败
             bus.publish("finding.verify_error",
                         f"验证闭环处理失败：{type(exc).__name__}: {exc}",
@@ -1949,6 +2158,14 @@ class Orchestrator:
         # 放到它们后面等于「任务成了但账没记上」。
         self._record_usage(task, execution_id, result)
         registry.record_result(agent["id"], True, cost_ms)
+        if agent.get("endpoint"):
+            from . import retry_policy as _rp
+            _rp.note_success(str(agent["endpoint"]))
+        if _is_verify_task:
+            try:
+                self._refinalize_after_verify(task["project_id"])
+            except Exception:  # noqa: BLE001
+                pass
         self._tried.pop(task["id"], None)
         self._none_events.pop(task["id"], None)
         bus.publish(
@@ -1972,7 +2189,10 @@ class Orchestrator:
         # 高危/严重但只有「疑似」的结论 → 自动派生最小复现任务。
         # 这是补上「发现之后没人验」的闭环：不自动利用、不扩大范围，
         # 只让另一个执行者用最小请求确认它到底存不存在。
-        self._auto_verify_findings(task, found)
+        # 复核任务自己不再派生复核：否则一条 vuln_probe 会产生「复核的复核」，
+        # 每轮都消耗一份额度，直到 AUTO_VERIFY_MAX_PER_PROJECT 用完为止。
+        if not _is_verify_task:
+            self._auto_verify_findings(task, found)
         master.capture_experience(task["project_id"], {**task, "agent_id": agent["id"]}, result)
         master.capture_agent_trait(agent, task, True)
         return {"ok": True, "status": "Completed"}
@@ -2000,12 +2220,20 @@ class Orchestrator:
         vs = verify_mod.stats(project_id)
         if int(vs.get("unsettled") or 0) > 0:
             return False
+        # 还有失败任务时不能提回 Completed：那会把「有活没干成」洗成成功，
+        # 报告看起来完整、实际缺口被永久掩盖。降级状态正是要保留这个事实。
+        failed = db.q1(
+            "SELECT COUNT(*) AS n FROM tasks WHERE project_id=? AND status='Failed'",
+            (project_id,),
+        ) or {}
+        if int(failed.get("n") or 0) > 0:
+            return False
         # 高危全部有结论 → 重新出报告并提回 Completed
         try:
             report = master.report(project_id)
         except Exception:  # noqa: BLE001 - 报告失败不挡状态修正
             report = {}
-        db.x("UPDATE projects SET status='Completed', updated_at=? WHERE id=?",
+        db.x("UPDATE projects SET status='Completed', updated_at=? WHERE id=? AND status='Partially Completed'",
              (db.now(), project_id))
         bus.publish(
             "project.refinalized",
@@ -2270,7 +2498,7 @@ class Orchestrator:
             row["id"]: row["status"]
             for row in db.q(f"SELECT id, status FROM tasks WHERE id IN ({marks})", tuple(children))
         }
-        return [cid for cid in children if states.get(cid) not in config.TERMINAL_STATES]
+        return [cid for cid in children if cid in states and states.get(cid) not in config.TERMINAL_STATES]
 
     def _defer_for_children(self, task: dict, agent: dict, execution_id: str,
                             result: dict, verdict: dict, pending: list[str]) -> dict:
@@ -2282,26 +2510,28 @@ class Orchestrator:
         meta["await_children"] = True
         meta["is_lead"] = True
         meta["first_run_output"] = str(result.get("output") or "")[:2000]
-        db.x(
-            "UPDATE executions SET status='Succeeded', finished_at=?, latency_ms=?, output=?, meta=? "
-            "WHERE id=? AND status='Running'",
-            (db.now(), cost_ms, str(result.get("output") or "")[:4000],
-             db.jdumps({**(db.jloads((db.q1("SELECT meta FROM executions WHERE id=?", (execution_id,)) or {})
-                                    .get("meta"), {}) or {}),
-                        "review": verdict,
-                        **({"session_id": str((result.get("data") or {}).get("session_id"))}
-                           if (result.get("data") or {}).get("session_id") else {})}),
-            execution_id),
-        )
+        with db.tx():
+            c_exec = db.x(
+                "UPDATE executions SET status='Succeeded', finished_at=?, latency_ms=?, output=?, meta=? "
+                "WHERE id=? AND status='Running'",
+                (db.now(), cost_ms, str(result.get("output") or "")[:4000],
+                 db.jdumps({**(db.jloads((db.q1("SELECT meta FROM executions WHERE id=?", (execution_id,)) or {})
+                                        .get("meta"), {}) or {}),
+                            "review": verdict,
+                            **({"session_id": str((result.get("data") or {}).get("session_id"))}
+                               if (result.get("data") or {}).get("session_id") else {})}),
+                execution_id),
+            )
+            if c_exec == 1:
+                db.x(
+                    "UPDATE tasks SET status='Blocked', error='', meta=?, updated_at=? "
+                    "WHERE id=? AND status IN ('Assigned','Running','Reviewing') "
+                    "AND (current_execution_id='' OR current_execution_id=?)",
+                    (db.jdumps(meta), db.now(), task["id"], execution_id),
+                )
         # 这次跑完但还在等分支回传：它已经烧了 token，先记上，
         # 否则同一个任务第二次落定时只记第二笔，第一笔凭空消失。
         self._record_usage(task, execution_id, result)
-        db.x(
-            "UPDATE tasks SET status='Blocked', error='', meta=?, updated_at=? "
-            "WHERE id=? AND status IN ('Assigned','Running','Reviewing') "
-            "AND (current_execution_id='' OR current_execution_id=?)",
-            (db.jdumps(meta), db.now(), task["id"], execution_id),
-        )
         registry.record_result(agent["id"], True, cost_ms)
         bus.publish(
             "orch.awaiting_children",
@@ -2452,40 +2682,56 @@ class Orchestrator:
             # 同一次请求里背靠背跑两轮，指名者只要比别的 Worker 晚到一次轮询，
             # 放宽轮就把活截走了（实测：指名 Codex，实际被 Claude Code 领走）。
             meta["prefer_until"] = _prefer_deadline()
-        db.insert(
-            "INSERT INTO tasks(id, project_id, title, description, capability, status, priority, "
-            "risk, payload, meta, created_at, updated_at, parent_task) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                task_id, parent["project_id"], (title or goal)[:60], goal, capability, "Ready", 5,
-                "", db.jdumps(payload), db.jdumps(meta), db.now(), db.now(), parent_task_id,
-            ),
-        )
-        parent_meta["children"] = [*siblings, task_id]
-        parent_meta["is_lead"] = True
-        # 父任务已经收尾（不落 Completed 而是挂回 Blocked）：分支一到终态，
-        # 平台就会把结果回传给 lead、重新派发一次做汇总。
-        # 没有这一步，"lead 先跑完、分支后派生"就永远等不到回传 —— 正是
-        # native lead 秒回、LLM lead 慢跑这两种节奏都必须成立的原因。
         deferred = False
-        if parent["status"] in ("Completed", "Failed"):
-            parent_meta["await_children"] = True
-            parent_meta.pop("children_results", None)
-            moved = db.x(
-                "UPDATE tasks SET status='Blocked', meta=?, updated_at=? "
-                "WHERE id=? AND status IN ('Completed','Failed')",
-                (db.jdumps(parent_meta), db.now(), parent_task_id),
+        # 子任务落库与父任务 meta 的 children 列表必须在同一个事务里做「读-改-写」：
+        # lead 并发派生两个分支时，两边各自读到同一份旧列表再覆盖写回，
+        # 后写的那个会把另一个子任务从 children 里抹掉 —— 父任务永远等不到
+        # 那个分支的回传，编排就此断一条腿。
+        with db.tx() as _c:
+            fresh_parent = _c.execute("SELECT status, meta FROM tasks WHERE id=?",
+                                      (parent_task_id,)).fetchone()
+            if not fresh_parent:
+                raise ValueError("父任务不存在")
+            live_meta = db.jloads(fresh_parent["meta"], {}) or {}
+            live_children = [c for c in (live_meta.get("children") or []) if isinstance(c, str)]
+            if task_id not in live_children:
+                live_children.append(task_id)
+            parent_meta.update(live_meta)
+            parent_meta["children"] = live_children
+            parent_meta["is_lead"] = True
+            _c.execute(
+                "INSERT INTO tasks(id, project_id, title, description, capability, status, priority, "
+                "risk, payload, meta, created_at, updated_at, parent_task) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    task_id, parent["project_id"], (title or goal)[:60], goal, capability, "Ready", 5,
+                    "", db.jdumps(payload), db.jdumps(meta), db.now(), db.now(), parent_task_id,
+                ),
             )
-            deferred = moved == 1
-            if deferred:
-                bus.publish(
-                    "orch.lead_reopened",
-                    f"「{parent['title']}」已收尾，因新分支派生重新挂起等待回传",
-                    project_id=parent["project_id"],
-                    task_id=parent_task_id,
-                    actor="Orchestrator",
-                )
-        db.x("UPDATE tasks SET meta=?, updated_at=? WHERE id=?", (db.jdumps(parent_meta), db.now(), parent_task_id))
+            # 父任务已经收尾（不落 Completed 而是挂回 Blocked）：分支一到终态，
+            # 平台就会把结果回传给 lead、重新派发一次做汇总。
+            # 没有这一步，"lead 先跑完、分支后派生"就永远等不到回传 —— 正是
+            # native lead 秒回、LLM lead 慢跑这两种节奏都必须成立的原因。
+            if str(fresh_parent["status"]) in ("Completed", "Failed"):
+                parent_meta["await_children"] = True
+                parent_meta.pop("children_results", None)
+                moved = _c.execute(
+                    "UPDATE tasks SET status='Blocked', meta=?, updated_at=? "
+                    "WHERE id=? AND status IN ('Completed','Failed')",
+                    (db.jdumps(parent_meta), db.now(), parent_task_id),
+                ).rowcount
+                deferred = moved == 1
+            else:
+                _c.execute("UPDATE tasks SET meta=?, updated_at=? WHERE id=?",
+                           (db.jdumps(parent_meta), db.now(), parent_task_id))
+        if deferred:
+            bus.publish(
+                "orch.lead_reopened",
+                f"「{parent['title']}」已收尾，因新分支派生重新挂起等待回传",
+                project_id=parent["project_id"],
+                task_id=parent_task_id,
+                actor="Orchestrator",
+            )
         bus.publish(
             "orch.child_created",
             f"「{parent['title']}」派生分支「{(title or goal)[:40]}」（{capability}）",
@@ -2603,8 +2849,8 @@ class Orchestrator:
                 )
                 self._inflight.discard(cid)
                 cancelled.append(cid)
-        # 等待回传的 lead 直接放行（带部分结果），别让它永远挂着
-        if meta.get("await_children"):
+        # 等待回传的 lead 仅在急停（gate=stop）时强制放行（带部分结果）
+        if gate == "stop" and meta.get("await_children"):
             pending = self._pending_children(task)
             results = []
             for cid in children:
@@ -2642,10 +2888,12 @@ class Orchestrator:
 
         单独算而不是复用任务的 task_timeout：规划任务从没被领取过，
         没有 execution 可查，而 task_timeout 是给「已经在跑」的执行用的。
-        这里给它一个独立上限（默认 300 秒），够桥启动，也不会让人干等。
+        这里给它一个独立上限（默认 1800 秒），够桥启动，也不会让人干等。
         """
+        meta = task.get("meta") or {}
+        anchor = str(meta.get("wait_started_at") or task.get("created_at") or "")
         try:
-            created = datetime.fromisoformat(str(task.get("created_at") or ""))
+            created = datetime.fromisoformat(anchor)
         except (TypeError, ValueError):
             return False
         waited = (datetime.now(created.tzinfo) - created).total_seconds()
@@ -2653,16 +2901,7 @@ class Orchestrator:
         return waited > max(30, limit)
 
     def _handle_plan_failure(self, task: dict, reason: str) -> None:
-        """规划任务失败：先请主 Agent 重试，重试用尽 → 项目 Failed。
-
-        为什么不直接判项目失败：模型偶尔会漏 JSON 围栏、把依赖写错，
-        重给一次往往就对了。而反复失败还硬等，等于让整个项目卡在 Planning。
-
-        为什么重试用尽后**不再降级到平台代拆**（2026-11-05）：平台的启发式
-        模板与内置 LLM 已按「规划归主 Agent」的约定移除——主 Agent 拆不出来，
-        就没有第二个大脑兜底。判项目失败并把主 Agent 的原始输出附在错误里，
-        让用户能直接看到它为什么拆不出来。
-        """
+        """规划任务失败：先请主 Agent 重试，重试用尽 → 项目 Failed。"""
         attempt = int(task.get("attempts") or 0)
         max_attempts = int(db.get_setting("orchestrator.max_attempts", "2") or 2)
         project = db.q1("SELECT * FROM projects WHERE id=?", (task["project_id"],))
@@ -2670,18 +2909,21 @@ class Orchestrator:
             return
 
         if attempt < max_attempts:
+            meta = dict(task.get("meta") or {})
+            meta["wait_started_at"] = db.now()
+            next_attempt = attempt + 1
             db.x(
-                "UPDATE tasks SET status='Ready', error=?, updated_at=? WHERE id=?",
-                (reason[:900], db.now(), task["id"]),
+                "UPDATE tasks SET status='Ready', attempts=?, error=?, meta=?, updated_at=? WHERE id=?",
+                (next_attempt, reason[:900], db.jdumps(meta), db.now(), task["id"]),
             )
             bus.publish(
                 "plan.retrying",
-                f"主 Agent 给的计划无法使用，已请它重试（第 {attempt + 1}/{max_attempts} 次）：{reason[:160]}",
+                f"主 Agent 给的计划无法使用，已请它重试（第 {next_attempt}/{max_attempts} 次）：{reason[:160]}",
                 project_id=project["id"],
                 task_id=task["id"],
                 actor="Orchestrator",
                 level="warn",
-                payload={"attempt": attempt, "reason": reason[:400]},
+                payload={"attempt": next_attempt, "reason": reason[:400]},
             )
             return
 
@@ -2789,68 +3031,75 @@ class Orchestrator:
         return True
 
     def _handle_failure(self, task: dict, reason: str, agent_id: str = "") -> None:
-        task = db.load_task(task["id"]) or task
-        if task["status"] in ("Completed", "Cancelled", "Failed"):
-            return
-        # 规划任务失败不走「重规划」：replanner 会去生成替代任务，
-        # 但规划任务本身没有可替代性 —— 要么主 Agent 重给一份，要么项目直接失败
-        # （平台模板已随「规划归主 Agent」移除，不再有代拆这条路）。
-        # 硬塞给 replanner 只会造出一堆莫名节点。
-        if (task.get("meta") or {}).get("plan_phase"):
-            self._handle_plan_failure(task, reason)
-            return
-        tried = self._tried.setdefault(task["id"], [])
-        if agent_id and agent_id not in tried:
-            tried.append(agent_id)
-        attempt = int(task.get("attempts") or 0)
-        decision = master.replan(task, reason, attempt, tried)
-
-        if decision["action"] == "fail":
-            # ---- 自动重发：重试预算用完 ≠ 判死 ----
-            # 五层重试管的是「这一次怎么再试一遍」，它有自己的次数上限（默认 2）。
-            # 上限一到 tasks.status 就被写成 Failed，**再没人会碰它** ——
-            # 下游跟着「上游失败，依赖无法满足」级联全灭，整条链就断在这里。
-            # 用户的疑问「失败了为什么不能自动重新发」问的就是这一步。
-            #
-            # 这里加一层**独立预算**的自动重发：
-            #   · 只对可恢复类失败（连不上 / 空产出 / 端点侧 / 熔断）生效；
-            #     意图类（计划本身不对）和不可恢复（越权/无目标）重发多少次都一样，
-            #     那两种必须停在 Failed 让人看。
-            #   · 预算记在 meta.auto_requeues，**不复用 attempts** ——
-            #     复用的话一重排就把重试次数记满，第二步又立刻判死。
-            #   · 每次退避 30s × 2^n（封顶 5 分钟），避免对着一个坏端点狂打。
-            requeued = self._auto_requeue(task, decision, reason)
-            if requeued:
+        with _LOCK:
+            task = db.load_task(task["id"]) or task
+            if task["status"] in ("Completed", "Cancelled", "Failed"):
                 return
+            # 规划任务失败不走「重规划」：replanner 会去生成替代任务，
+            # 但规划任务本身没有可替代性 —— 要么主 Agent 重给一份，要么项目直接失败
+            # （平台模板已随「规划归主 Agent」移除，不再有代拆这条路）。
+            # 硬塞给 replanner 只会造出一堆莫名节点。
+            if (task.get("meta") or {}).get("plan_phase"):
+                self._handle_plan_failure(task, reason)
+                return
+            tried = self._tried.setdefault(task["id"], [])
+            if agent_id and agent_id not in tried:
+                tried.append(agent_id)
+            attempt = int(task.get("attempts") or 0)
+            decision = master.replan(task, reason, attempt, tried)
+
+            if decision["action"] == "fail":
+                requeued = self._auto_requeue(task, decision, reason)
+                if requeued:
+                    return
+                db.x(
+                    "UPDATE tasks SET status='Failed', error=?, updated_at=? WHERE id=? AND status NOT IN ('Completed','Cancelled')",
+                    (decision["reason"][:900], db.now(), task["id"]),
+                )
+                bus.publish(
+                    "task.failed",
+                    f"失败「{task['title']}」：{decision['reason']}",
+                    project_id=task["project_id"],
+                    task_id=task["id"],
+                    actor="Rabbit Master",
+                    level="error",
+                    payload={"attempts": attempt, "reason": decision["reason"],
+                             "layer": decision.get("layer")},
+                )
+                from .master import replanner
+
+                replanner.record_experience(task["project_id"], task, reason)
+                self._tried.pop(task["id"], None)
+                self._none_events.pop(task["id"], None)
+                return
+
+            # ---- 意图类失败：计划本身不可用 → 重规划（换人没用）----
+            if decision["action"] == "replan":
+                meta = db.jloads(task.get("meta"), {}) or {}
+                meta["replan_requested"] = True
+                db.x(
+                    "UPDATE tasks SET status='Retrying', error=?, meta=?, updated_at=? "
+                    "WHERE id=? AND status NOT IN ('Completed','Cancelled')",
+                    (decision["reason"][:900], db.jdumps(meta), db.now(), task["id"]),
+                )
+                bus.publish(
+                    "task.replanning",
+                    f"重规划「{task['title']}」：{decision['reason']}",
+                    project_id=task["project_id"],
+                    task_id=task["id"],
+                    actor="Rabbit Master",
+                    level="warn",
+                    payload=decision,
+                )
+                return
+
             db.x(
-                "UPDATE tasks SET status='Failed', error=?, updated_at=? WHERE id=?",
-                (decision["reason"][:900], db.now(), task["id"]),
+                "UPDATE tasks SET status='Retrying', error=?, updated_at=? "
+                "WHERE id=? AND status NOT IN ('Completed','Cancelled')",
+                (reason[:900], db.now(), task["id"]),
             )
             bus.publish(
-                "task.failed",
-                f"失败「{task['title']}」：{decision['reason']}",
-                project_id=task["project_id"],
-                task_id=task["id"],
-                actor="Rabbit Master",
-                level="error",
-                payload={"attempts": attempt, "reason": decision["reason"],
-                         "layer": decision.get("layer")},
-            )
-            from .master import replanner
-
-            replanner.record_experience(task["project_id"], task, reason)
-            self._tried.pop(task["id"], None)
-            self._none_events.pop(task["id"], None)
-            return
-
-        # ---- 意图类失败：计划本身不可用 → 重规划（换人没用）----
-        if decision["action"] == "replan":
-            db.x(
-                "UPDATE tasks SET status='Retrying', error=?, updated_at=? WHERE id=?",
-                (decision["reason"][:900], db.now(), task["id"]),
-            )
-            bus.publish(
-                "task.replanning",
+                "task.retrying",
                 f"重规划「{task['title']}」：{decision['reason']}",
                 project_id=task["project_id"],
                 task_id=task["id"],
@@ -2858,45 +3107,50 @@ class Orchestrator:
                 level="warn",
                 payload=decision,
             )
+            target_agent = decision.get("agent_id")
+            if decision["action"] == "retry":
+                if tried:
+                    tried.pop()
+            elif target_agent:
+                db.x("UPDATE tasks SET agent_id=?, updated_at=? WHERE id=?", (target_agent, db.now(), task["id"]))
             meta = db.jloads(task.get("meta"), {}) or {}
-            meta["replan_requested"] = True
-            db.x("UPDATE tasks SET meta=?, updated_at=? WHERE id=?",
+            meta.pop("no_agent", None)
+            # 拉取型 Worker 失败后必须真的能换人：payload.assigned_agent 若还
+            # 钉着故障 Worker，它会一直在 claim 里抢回同一个任务，健康同伴
+            # 永远接不到。这里把失败者记进黑名单，并在有其它在线 Worker 时
+            # 解除指名，让任务重新变成「谁都能领」。
+            # 只有存在**替代** Worker 时才拉黑：单 Worker 部署把唯一执行者
+            # 拉黑，任务就永远没人接（宁可再试它一次）。
+            if agent_id:
+                alt_ready = any(
+                    a.get("id") != agent_id
+                    and str(a.get("kind") or "").lower() == "remote"
+                    and str(a.get("status") or "") in registry.ONLINE_STATES
+                    for a in registry.list_agents()
+                )
+                if alt_ready:
+                    excluded = [str(x) for x in (meta.get("excluded_agents") or [])]
+                    if agent_id not in excluded:
+                        excluded.append(agent_id)
+                    meta["excluded_agents"] = excluded[:12]
+                    payload = db.jloads(task.get("payload"), {}) or {}
+                    if str(payload.get("assigned_agent") or "") == agent_id:
+                        payload.pop("assigned_agent", None)
+                        db.x("UPDATE tasks SET payload=?, updated_at=? WHERE id=?",
+                             (db.jdumps(payload), db.now(), task["id"]))
+                else:
+                    # 没有替代者：至少别把它永久钉死在 payload 上，下一轮
+                    # 让它自己重试；但不写 excluded_agents。
+                    meta.pop("excluded_agents", None)
+            retry_after = int(decision.get("retry_after") or 0)
+            if retry_after > 0:
+                meta["retry_after"] = (datetime.now().astimezone()
+                                       + timedelta(seconds=retry_after)).isoformat(timespec="seconds")
+            else:
+                meta.pop("retry_after", None)
+            db.x("UPDATE tasks SET status='Ready', meta=?, updated_at=? "
+                 "WHERE id=? AND status NOT IN ('Completed','Cancelled')",
                  (db.jdumps(meta), db.now(), task["id"]))
-            return
-
-        db.x(
-            "UPDATE tasks SET status='Retrying', error=?, updated_at=? WHERE id=?",
-            (reason[:900], db.now(), task["id"]),
-        )
-        bus.publish(
-            "task.retrying",
-            f"重规划「{task['title']}」：{decision['reason']}",
-            project_id=task["project_id"],
-            task_id=task["id"],
-            actor="Rabbit Master",
-            level="warn",
-            payload=decision,
-        )
-        target_agent = decision.get("agent_id")
-        if decision["action"] == "retry":
-            # 同 Agent 重试：把它从排除名单里放回去，否则永远匹配不到任何人
-            if tried:
-                tried.pop()
-        elif target_agent:
-            db.x("UPDATE tasks SET agent_id=?, updated_at=? WHERE id=?", (target_agent, db.now(), task["id"]))
-        meta = db.jloads(task.get("meta"), {}) or {}
-        meta.pop("no_agent", None)
-        # ---- 端点冷却----
-        # 端点刚失败过就先等一会儿再打，别立刻硬重 —— 连续打同一个坏端点
-        # 既浪费时间又会撞上限流。
-        retry_after = int(decision.get("retry_after") or 0)
-        if retry_after > 0:
-            meta["retry_after"] = (datetime.now().astimezone()
-                                   + timedelta(seconds=retry_after)).isoformat(timespec="seconds")
-        else:
-            meta.pop("retry_after", None)
-        db.x("UPDATE tasks SET status='Ready', meta=?, updated_at=? WHERE id=?",
-             (db.jdumps(meta), db.now(), task["id"]))
 
     # -------- 收尾 --------
     def _finish_project(self, project: dict, tasks: list[dict]) -> None:
@@ -2919,6 +3173,31 @@ class Orchestrator:
             status = "Failed"
         else:
             status = "Partially Completed"
+        # ---- 目标驱动循环（必须先于报告）----
+        # 还有没测透的资产、轮次没到上限，就把覆盖账本交给主 Agent，由它决定
+        # 续拆还是宣布收尾。以前这段在 master.report() 之后跑：每次续轮都会先
+        # 落一份「阶段报告」，项目状态也在 Completed / Planning 之间来回抖。
+        if ok > 0:
+            try:
+                from . import exploration
+
+                decision = exploration.next_round_decision(project_id, ok, failed)
+            except Exception as exc:  # noqa: BLE001 - 账本故障不能挡住收尾
+                decision = None
+                bus.publish("loop.skipped", f"覆盖账本计算失败，跳过续轮判断：{exc}",
+                            project_id=project_id, actor="Rabbit Master", level="warn")
+            if decision:
+                try:
+                    queued = bool(master.plan_next_round(project, decision).get("queued"))
+                except Exception as exc:  # noqa: BLE001
+                    queued = False
+                    bus.publish("loop.skipped", f"下一轮发起失败：{exc}",
+                                project_id=project_id, actor="Rabbit Master", level="warn")
+                if queued:
+                    # 项目已回 Planning 等主 Agent 回报，本轮不发 project.finished，
+                    # 也不生成报告；主 Agent 续拆 → _settle_plan 推回 Running，
+                    # 宣布收尾 → 再次走到这里，那时才真正收尾。
+                    return
         # ---- 交付门禁：还有高危没复现的，不许算「完成」 ----
         # 以前只要任务全 Succeeded 就写 Completed，哪怕 92 条发现一条都没验证过。
         # 这里如实降级并说明原因，而不是把「跑完了」冒充「做完了」。
@@ -2957,29 +3236,6 @@ class Orchestrator:
                             actor="Rabbit Master", level="error")
         db.x("UPDATE projects SET status=?, updated_at=? WHERE id=? AND status='Reviewing'",
              (status, db.now(), project_id))
-        # ---- 目标驱动循环----
-        # 收尾前先看探索图：还有没测透的资产、轮次没到上限，就把覆盖账本
-        # 交给主 Agent，由它决定续拆还是宣布收尾 —— 不是平台替它决定。
-        if failed == 0 or ok > 0:
-            try:
-                from . import exploration
-
-                decision = exploration.next_round_decision(project_id, ok, failed)
-            except Exception as exc:  # noqa: BLE001 - 账本故障不能挡住收尾
-                decision = None
-                bus.publish("loop.skipped", f"覆盖账本计算失败，跳过续轮判断：{exc}",
-                            project_id=project_id, actor="Rabbit Master", level="warn")
-            if decision:
-                try:
-                    queued = bool(master.plan_next_round(project, decision).get("queued"))
-                except Exception as exc:  # noqa: BLE001
-                    queued = False
-                    bus.publish("loop.skipped", f"下一轮发起失败：{exc}",
-                                project_id=project_id, actor="Rabbit Master", level="warn")
-                if queued:
-                    # 项目已回 Planning 等主 Agent 回报，本轮不发 project.finished；
-                    # 主 Agent 续拆 → _settle_plan 推回 Running；宣布收尾 → 再次走到这里。
-                    return
         bus.publish(
             "project.finished",
             f"项目结束：{ok} 成功 / {failed} 失败" + ("，报告已生成" if report_id else ""),

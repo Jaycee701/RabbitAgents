@@ -30,6 +30,14 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from shutil import which
+
+try:  # 作为包导入（tests: from tools import probe_protocol）
+    from . import _runtime as _rt
+except ImportError:  # 作为脚本运行（python tools/probe_protocol.py）
+    # 不能写 `from tools import _runtime`：脚本模式下 sys.path[0] 就是 tools/，
+    # 而机器上可能装着 PyPI 的同名 `tools` 包，会优先命中它并报 ImportError。
+    import _runtime as _rt  # type: ignore[no-redef]
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -83,6 +91,9 @@ def _run(argv: list[str], stdin_text: str | None = None, timeout: int = TIMEOUT)
     try:
         out, err = proc.communicate(input=stdin_text, timeout=timeout)
     except subprocess.TimeoutExpired:
+        # .cmd 包装下真正干活的是 node 子进程：只杀外层 cmd 会留下孤儿，
+        # 它继续持有 stdout 管道，communicate() 于是又卡满第二个超时。
+        _rt.kill_tree(proc.pid)
         proc.kill()
         try:
             out, err = proc.communicate(timeout=3)
@@ -139,8 +150,9 @@ def _detect_noninteractive_flag(help_text: str) -> str:
         context = " ".join(lines[i:i + 3]).lower()
         if any(hint in context for hint in hints):
             # 优先长标志，读起来更清楚
+            tokens = [t.strip(",") for t in re.split(r"[\s,/]+", stripped) if t.startswith("-")]
             for cand in _NONINTERACTIVE_FLAGS:
-                if cand in flag_part:
+                if cand in tokens or flag_part == cand:
                     return cand
     return ""
 
@@ -278,14 +290,33 @@ def probe(bin_path: str, timeout: int = TIMEOUT) -> dict:
         result["warning"] = "bin 不能为空"
         return result
 
-    # 解析可执行文件（跟 generic_provider.resolve_bin 同款）
-    if os.sep in bin_path or (os.altsep and os.altsep in bin_path):
-        p = Path(bin_path)
-        result["resolved"] = p.is_file()
+    # 解析可执行文件：与 generic_provider.resolve_bin 同一口径。
+    # 这一步除了 which，还会认包管理器目录（WinGet/Scoop/pnpm/Bun/Volta…）
+    # 与空壳 .cmd —— 否则刚装完没刷新 PATH 时，探测会先报「找不到」，
+    # 让用户以为这个 CLI 装坏了。
+    resolved_bin = ""
+    try:
+        from tools import generic_provider as _gp
+        resolved_bin = _gp.resolve_bin({"bin": bin_path})
+    except Exception:  # noqa: BLE001 - 模块不可用时退回老的 which/路径判定
+        resolved_bin = ""
+    if resolved_bin:
+        result["resolved"] = True
+        # 用户填的是命令名、但它来自非 PATH 目录：把真实路径写进建议配置，
+        # 否则保存后会指向一个「现在 which 得到、重启后又找不到」的名字。
+        if (bin_path == resolved_bin or
+                (os.sep not in bin_path and not (os.altsep and os.altsep in bin_path)
+                 and not which(bin_path))):
+            result["config"]["bin"] = resolved_bin
     else:
-        from shutil import which
-        result["resolved"] = bool(which(bin_path))
-    if not result["resolved"]:
+        raw = Path(bin_path)
+        if (os.sep in bin_path or (os.altsep and os.altsep in bin_path)) and raw.is_file():
+            # 文件在、但 cli_usable 判定不可用：典型的卸载残留空壳 .cmd。
+            result["warning"] = (
+                f"{bin_path} 存在，但它指向的入口（js/exe）已经不在了 —— "
+                f"多半是卸载残留的空壳 .cmd/.bat。重装该 CLI，或改填真实的 "
+                f"可执行文件路径。")
+            return result
         result["warning"] = f"找不到可执行文件 {bin_path}；请填完整路径或确认已在 PATH"
         return result
 
@@ -294,7 +325,10 @@ def probe(bin_path: str, timeout: int = TIMEOUT) -> dict:
     # 1) --help：先找非交互标志，再找子命令。
     #    顺序有讲究 —— TUI 型 CLI（grok）有子命令但直接跑提示词会开全屏界面，
     #    真正让它吐正文的是 -p/--single 这类标志。
-    help_out, help_err, _ = _run([bin_path, "--help"], timeout=timeout)
+    #    这里只依赖 tools/_runtime（零依赖），不再 import bridge_agent：
+    #    打包成 exe 后桥模块是动态加载的，拖它进来会连带缺标准库而崩。
+    cmd_head = _rt.cli_argv(resolved_bin)
+    help_out, help_err, _ = _run([*cmd_head, "--help"], timeout=timeout)
     help_text = help_out or help_err
     flag = _detect_noninteractive_flag(help_text)
     sub = _detect_subcommand(help_text)
@@ -308,7 +342,7 @@ def probe(bin_path: str, timeout: int = TIMEOUT) -> dict:
         evidence.append("--help 未发现子命令或非交互标志，args 留空")
 
     # 2) 试 argv 模式（桥默认方式）
-    argv = [bin_path, *result["config"]["args"], PROBE_PROMPT]
+    argv = [*cmd_head, *result["config"]["args"], PROBE_PROMPT]
     out, err, code = _run(argv, timeout=timeout)
     combined = out or err
     err_hint, err_line = _looks_like_error(combined)
@@ -327,7 +361,7 @@ def probe(bin_path: str, timeout: int = TIMEOUT) -> dict:
     got_body = bool((out or "").strip())
     if not got_body:
         # 3) argv 没输出，试 stdin 模式
-        out2, err2, code2 = _run([bin_path, *result["config"]["args"]],
+        out2, err2, code2 = _run([*cmd_head, *result["config"]["args"]],
                                  stdin_text=PROBE_PROMPT, timeout=timeout)
         if (out2 or "").strip() and not _looks_like_tui(out2):
             result["config"]["prompt_via"] = "stdin"
@@ -345,8 +379,8 @@ def probe(bin_path: str, timeout: int = TIMEOUT) -> dict:
         result["config"]["text_path"] = path
         evidence.append(why)
         result["ok"] = True
-        # 置信度：拿到正文 + 有 help 佐证 = high；只拿到正文 = medium
-        result["confidence"] = "high" if (sub and got_body) else "medium"
+        # 置信度：拿到正文 + 有 help 佐证（子命令或单轮标志）= high；只拿到正文 = medium
+        result["confidence"] = "high" if ((flag or sub) and got_body) else "medium"
     else:
         evidence.append("没能拿到正文，保持默认 text 配置")
 

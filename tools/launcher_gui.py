@@ -527,7 +527,7 @@ class _LogTail:
     def _decode(raw: bytes) -> str:
         """按行解码：先 UTF-8，失败再 GBK。
 
-        平台/桥由启动器拉起时写 UTF-8；但用户也可能用「一键开启.bat」
+        平台/桥由启动器拉起时写 UTF-8；但用户也可能用「start-platform.bat」
         或外部命令启动（GBK），旧日志里还可能是两种编码混在一起。
         整段用 UTF-8 errors=replace 读会把中文全变成「■」，只能逐行试。
         """
@@ -579,11 +579,25 @@ class _Poller(QThread):
     离线退避：失败一次后拉长到 6s，避免每 2s 撞一次超时。
     """
 
-    sampled = pyqtSignal(bool, dict, dict)  # (平台在线, {worker name: row}, {provider: [agent]})
+    sampled = pyqtSignal(bool, bool, object, str, dict, dict)
+    # (平台在线, 端口被占, 桥看护信息, 平台库目录, {worker name: row}, {provider: [agent]})
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, data_dir: str = ""):
         super().__init__(parent)
         self._stop = False
+        self.background_mode = False  # 窗口最小化或失焦时自动降频，减少后台唤醒
+        self.data_dir = data_dir or str(ROOT / "data")
+
+    def _supervisor_info(self) -> tuple[int, set[str]] | None:
+        """读 pidfile 判断桥看护是否在跑（后台线程里做，不占 UI）。"""
+        try:
+            data = json.loads((Path(self.data_dir) / "bridges.pid").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        pid = int(data.get("supervisor") or 0)
+        if not pid_alive(pid):
+            return None
+        return pid, {str(k) for k in (data.get("bridges") or {})}
 
     def _pause(self, seconds: float):
         deadline = time.monotonic() + seconds
@@ -592,13 +606,34 @@ class _Poller(QThread):
 
     def run(self):
         while not self._stop:
-            online = platform_online()
+            # 一次采样把 UI 主线程需要的东西全算完：在线判定、端口、桥看护、
+            # 平台实际库目录。以前 _set_badge() 在 UI 线程里再 port_busy()
+            # + 读 pidfile + pid_alive()，每轮都可能有几十~百毫秒卡顿。
+            code, health = (0, {})
+            # 先探端口再发 HTTP（与 platform_online 同口诉），但只做一次：
+            # 以前 platform_online() 里发一次、这里再发一次，每轮两个请求。
+            listening = port_busy(8000)
+            if listening:
+                code, health = http_json("/api/health", timeout=2.0)
+            online = code == 200
+            health_db_dir = ""
+            if online:
+                db = str((health or {}).get("db") or "")
+                health_db_dir = str(Path(db).parent) if db else ""
+            port_in_use = True if online else listening
+            if health_db_dir:
+                self.data_dir = health_db_dir
+            supervisor = self._supervisor_info()
             workers = workers_by_name() if online else {}
             agents = agents_by_provider() if online else {}
             if self._stop:
                 break
-            self.sampled.emit(online, workers, agents)
-            self._pause(2.0 if online else 6.0)
+            self.sampled.emit(online, bool(port_in_use), supervisor, health_db_dir, workers, agents)
+            if online:
+                interval = 6.0 if self.background_mode else 2.0
+            else:
+                interval = 10.0 if self.background_mode else 6.0
+            self._pause(interval)
 
     def stop(self):
         self._stop = True
@@ -628,6 +663,26 @@ class _StopWorker(QThread):
         self.done.emit(self._tag, bool(ok), str(msg))
 
 
+class _PlatformPrepWorker(QThread):
+    """后台执行启动平台前的子进程预检（Python 校验 / 目录写探测 / WAL 自愈）。
+
+    旧版在 Qt 主线程里连续跑 2~3 个 `python -c` 子进程，点「启动平台服务」瞬间
+    界面会卡死 1~3 秒；挪到后台线程后点击即刻显示进度条，零卡顿。
+    """
+
+    done = pyqtSignal(dict)
+
+    def __init__(self, fn, parent=None):
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self):
+        try:
+            self.done.emit(self._fn())
+        except Exception as exc:  # noqa: BLE001
+            self.done.emit({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
 class _ProbeWorker(QThread):
     """后台跑协议探测。
 
@@ -653,8 +708,9 @@ class _ProbeWorker(QThread):
 class _ProbeDialog(QDialog):
     """探测新 CLI 的通用通道协议，确认后写入配置与终端表。
 
-    只支持目录里标了 `can_generic` 的条目 —— 它们有确定的 id 才能写进
-    bridges.json；目录外的任意 CLI 需要先加目录项，那是另一件事。
+    下拉里列目录中 `can_generic` 的条目（有确定的 id，写进 bridges.json 的是
+    `catalog-<id>`）；选「手动填写可执行文件」时按可执行文件名生成
+    `custom-<名>` 接入目录外 CLI —— 探测成功就能存，不是死胡同。
     """
 
     def __init__(self, parent=None, probe_fn=None):
@@ -664,6 +720,8 @@ class _ProbeDialog(QDialog):
         self._probe_fn = probe_fn      # 测试可注入；生产走 _ProbeWorker
         self._worker = None
         self._result: dict | None = None
+        # 目录扫描（含逐个 CLI 探路径）很重：一次构造只扫一遭，下拉切换不再重扫。
+        self._entries: list[dict] = self._generic_entries()
 
         lay = QVBoxLayout(self)
         tip = QLabel(
@@ -676,7 +734,7 @@ class _ProbeDialog(QDialog):
         form = QFormLayout()
         self.combo = QComboBox()
         self.combo.addItem("（手动填写可执行文件）", "")
-        for entry in self._generic_entries():
+        for entry in self._entries:
             self.combo.addItem(f"{entry['name']}  ·  {entry.get('generic_bin') or entry.get('cli')}",
                                entry["id"])
         self.combo.currentIndexChanged.connect(self._on_pick)
@@ -718,9 +776,11 @@ class _ProbeDialog(QDialog):
         eid = self.combo.currentData()
         if not eid:
             return
-        for entry in self._generic_entries():
+        for entry in self._entries:
             if entry["id"] == eid:
-                self.edit_bin.setText(str(entry.get("generic_bin") or entry.get("cli") or ""))
+                # 本机已扫到的真实路径优先（含别名 / 非 PATH 目录），否则用目录预设命令名
+                self.edit_bin.setText(str(entry.get("path") or entry.get("generic_bin")
+                                          or entry.get("cli") or ""))
                 break
 
     def _start_probe(self):
@@ -763,18 +823,14 @@ class _ProbeDialog(QDialog):
 
     def _apply(self):
         eid = self.combo.currentData()
-        if not eid:
-            QMessageBox.warning(
-                self, "需要目录条目",
-                "手动填写的可执行文件没有对应目录条目，无法写入终端表。\n\n"
-                "请在「目录条目」里选一项（OpenCode / OpenClaw / Hermes / "
-                "Grok Build / MiniMax Code / Antigravity），或到控制台的"
-                "「Agent 池 → 发现与接入」里接入。")
-            return
         cfg = (self._result or {}).get("config") or {}
+        bin_path = str(cfg.get("bin") or self.edit_bin.text().strip())
+        if not bin_path:
+            QMessageBox.warning(self, "缺少可执行文件", "先填可执行文件名或完整路径并完成探测。")
+            return
         payload = {
             "id": eid,
-            "bin": cfg.get("bin") or self.edit_bin.text().strip(),
+            "bin": bin_path,
             "args": cfg.get("args") or [],
             "prompt_via": cfg.get("prompt_via") or "argv",
             "output": cfg.get("output") or "text",
@@ -782,19 +838,32 @@ class _ProbeDialog(QDialog):
         }
         try:
             from backend import catalog
-            r = catalog.add_generic(eid, payload)
+            if eid:
+                r = catalog.add_generic(eid, payload)
+            else:
+                # 目录外的 CLI（qwen / aider / 自研工具…）：按可执行文件名生成 custom-<名> 接入
+                r = catalog.add_custom_generic(bin_path, payload)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "写入失败",
                                  f"{type(exc).__name__}: {exc}\n\n"
                                  f"可改到控制台「Agent 池 → 发现与接入」里接入。")
             return
+        term_name = str(((r or {}).get("terminal") or {}).get("name") or bin_path)
         QMessageBox.information(
             self, "已写入",
-            f"已写入配置与终端表：{payload['bin']}\n\n"
-            f"下一步：回主窗口点「2 按本机 Agent 安装终端表」或直接"
-            f"「4 启动桥服务」，桥起来后 Agent 池才会出现这个 Agent。")
+            f"已写入配置与终端表：{term_name}（{bin_path}）\n\n"
+            f"下一步：回主窗口点「4 启动桥服务」，桥起来后 Agent 池才会出现这个 Agent。")
         self._applied = True
         self.accept()
+
+    def closeEvent(self, event):
+        if self._worker is not None and self._worker.isRunning():
+            try:
+                self._worker.done.disconnect(self._on_done)
+            except (TypeError, RuntimeError):
+                pass
+            self._worker.wait(2000)
+        super().closeEvent(event)
 
 
 class LauncherWindow(QMainWindow):
@@ -828,8 +897,12 @@ class LauncherWindow(QMainWindow):
         self._platform_proc: subprocess.Popen | None = None
         self.bridge_proc: subprocess.Popen | None = None
         self._busy_state = False
+        self._port_busy = False          # 由 _Poller 在后台算好，UI 线程只读
+        self._supervisor_live = None     # 同上：后台读 pidfile + pid_alive
         self._last_bridge_start = 0.0
+        self._last_heartbeat_write = 0.0
         self._stop_workers: list[_StopWorker] = []
+        self._platform_prep_worker: _PlatformPrepWorker | None = None
 
         self._build_ui()
         self._refresh_scan(initial=True, log_line=True)
@@ -839,7 +912,7 @@ class LauncherWindow(QMainWindow):
         self._log_timer.timeout.connect(self._tick_logs)
         self._log_timer.start()
 
-        self.poller = _Poller(self)
+        self.poller = _Poller(self, data_dir=self._data_dir)
         self.poller.sampled.connect(self._on_sample)
         self.poller.start()
 
@@ -899,8 +972,11 @@ class LauncherWindow(QMainWindow):
         # generic 终端要按 generic_id 找图标：provider 都是 "generic"，
         # 只按 provider 查会全部退化成首字母徽章。
         key = provider
-        if provider == "generic":
-            gid = str((self._terminals.get("generic") or {}).get("generic_id") or "")
+        if provider == "generic" or provider.startswith("generic:"):
+            term = self._terminals.get(provider) or {}
+            gid = str(term.get("generic_id") or term.get("catalog_id") or "")
+            if not gid and provider.startswith("generic:"):
+                gid = provider.split(":", 1)[1]
             key = f"generic:{gid}"
         if key not in self._icon_cache:
             name = self._ICON_FILES.get(key) or self._ICON_FILES.get(provider)
@@ -908,7 +984,8 @@ class LauncherWindow(QMainWindow):
             pm = QPixmap(str(p)) if p else QPixmap()
             if pm.isNull():
                 # 目录里没有专属图标（如 gemini）时画一个字母徽章，别留空白
-                pm = self._letter_pixmap(provider[:1], self.theme["accent"], 22)
+                label_seed = (self.agents.get(provider) or {}).get("name") or provider
+                pm = self._letter_pixmap(str(label_seed)[:1], self.theme["accent"], 22)
             self._icon_cache[key] = QIcon(
                 pm.scaled(22, 22, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         return self._icon_cache[key]
@@ -1013,9 +1090,10 @@ class LauncherWindow(QMainWindow):
         self.btn_scan.setToolTip("重新扫描本机已安装的 Agent CLI（命令行）")
         self.btn_probe = QPushButton("探测新 CLI 并接入")
         self.btn_probe.setToolTip(
-            "目录里没有内置协议的 CLI（OpenCode / OpenClaw / Hermes / "
-            "Grok Build / MiniMax Code / Antigravity）点这里：\n"
-            "实际跑一次探测参数与输出格式，确认后写入通用通道配置")
+            "目录里没有内置协议的 CLI（OpenCode / OpenClaw / Hermes / Qwen Code / "
+            "Aider / Grok Build / MiniMax Code / Antigravity）点这里：\n"
+            "实际跑一次探测参数与输出格式，确认后写入通用通道配置；"
+            "也可直接填目录外的可执行文件（如 cursor-agent）按 custom-<名> 接入")
         self.btn_rebuild = QPushButton("2  按本机 Agent 安装终端表")
         self.btn_rebuild.setToolTip("按本机已安装的 Agent 重建 bridges.json，并同步平台 Agent 池")
         line1 = QFrame()
@@ -1124,7 +1202,8 @@ class LauncherWindow(QMainWindow):
         )
         try:
             r = subprocess.run([PYTHON, "-c", code, str(d)],
-                               capture_output=True, text=True, timeout=15)
+                               capture_output=True, text=True, timeout=15,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError) as exc:
             return False, f"子进程启动失败 {type(exc).__name__}: {exc}"
         if r.returncode == 0 and "OK" in (r.stdout or ""):
@@ -1157,6 +1236,9 @@ class LauncherWindow(QMainWindow):
             ok_exe, err_exe = _probe_writable(d)
             ok_py, err_py = (True, "") if ok_exe else self._probe_child(d)
             results.append((d, label, ok_exe, ok_py, err_exe, err_py))
+            # 最高优先级（项目 data/）已可写时直接命中，省掉后续 3 个目录的冗余磁盘探测
+            if d == project and (ok_exe or ok_py):
+                break
         for _d, label, ok_exe, ok_py, err_exe, err_py in results:
             if ok_exe:
                 self._log(f"  目录探测 {label} → 可写")
@@ -1186,7 +1268,7 @@ class LauncherWindow(QMainWindow):
                                     f"（复制数据库失败：{type(exc).__name__}）")
             return str(d), f"项目 data 不可用，改用 {label}：{d}"
         return str(project), ("所有候选目录都写不进去 —— 本机写入被整体拦截。"
-                              "请用「一键开启.bat」从命令行启动平台，"
+                              "请用「start-platform.bat」从命令行启动平台，"
                               "或双击 tools\\fix_permissions.bat 修复权限。")
 
     def _heal_db(self, data_dir: str) -> str:
@@ -1208,7 +1290,8 @@ class LauncherWindow(QMainWindow):
         )
         try:
             r = subprocess.run([PYTHON, "-c", code, str(db)],
-                               capture_output=True, text=True, timeout=20)
+                               capture_output=True, text=True, timeout=20,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError) as exc:
             return f"数据库自愈跳过：{type(exc).__name__}: {exc}"
         out = (r.stdout or "").strip()
@@ -1228,7 +1311,8 @@ class LauncherWindow(QMainWindow):
             return True
         try:
             r = subprocess.run([PYTHON, "-c", "import sys; print(sys.version_info[:2])"],
-                               capture_output=True, text=True, timeout=8)
+                               capture_output=True, text=True, timeout=8,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if r.returncode == 0:
                 LauncherWindow._python_ok = True
                 return True
@@ -1252,10 +1336,23 @@ class LauncherWindow(QMainWindow):
             return {}
         out: dict[str, dict] = {}
         for t in cfg.get("terminals") or []:
-            if isinstance(t, dict):
-                provider = str(t.get("provider") or "").strip().lower()
-                if provider and provider not in out:
-                    out[provider] = t
+            if not isinstance(t, dict):
+                continue
+            provider = str(t.get("provider") or "").strip().lower()
+            if not provider:
+                continue
+            if provider == "generic":
+                # 第 1 个通用终端保留 "generic" 键兼容单终端习惯与既有测试；
+                # 第 2 个及后续通用终端按 generic:<id> 独立建键，不再互相覆盖。
+                if "generic" not in out:
+                    out["generic"] = t
+                else:
+                    gid = str(t.get("generic_id") or t.get("catalog_id") or t.get("id") or len(out))
+                    key = f"generic:{gid}"
+                    if key not in out:
+                        out[key] = t
+            elif provider not in out:
+                out[provider] = t
         return out
 
     def _refresh_scan(self, initial: bool = False, log_line: bool = False):
@@ -1274,10 +1371,9 @@ class LauncherWindow(QMainWindow):
         self._terminals = self._load_terminals()
         # 通用通道终端（provider=generic）不在 discovery 的 6 种内置 provider 里，
         # 但它们确实写在 bridges.json 里、桥也支持（--provider generic）。
-        # 不补进表格的话，用户探测接入完看不到它，勾选列表里也没有，
-        # 「启动桥服务」永远不会把它带起来 —— 表现为「写入了但 Agent 池没出现」。
+        # 支持多条通用终端并存（如同时接入 OpenCode 与 Grok Build）。
         for prov, term in self._terminals.items():
-            if prov in installed or prov != "generic":
+            if prov in installed or str(term.get("provider") or "").strip().lower() != "generic":
                 continue
             from tools import generic_provider
             gid = str(term.get("generic_id") or "")
@@ -1289,19 +1385,24 @@ class LauncherWindow(QMainWindow):
                 "ok": True,
                 "name": str(term.get("name") or gid or "通用通道 CLI"),
                 "path": str(cfg.get("bin") or ""),
-                "provider": prov,
+                "provider": "generic",
                 "generic": True,
+                "generic_id": gid,
             }
         # 目录里标了 can_generic 的 CLI，本机装了但还没接入的，也要列出来。
         # 否则 grok / antigravity 这种走通用通道的 CLI，在终端表为空时
         # 会完全从列表消失 —— 用户以为「扫描不到」，实际是 discovery 只认
-        # 6 种内置 provider。这里只做「存在性」判断（查 PATH），不执行 CLI。
+        # 6 种内置 provider。这里复用 catalog.list_all() 的扫描路径（含别名、
+        # 包管理器目录、空壳 .cmd 校验），不自己再写一套探测。
         try:
             from backend import catalog as _catalog
-            from shutil import which as _which
             catalog_items = _catalog.list_all().get("catalog") or []
         except Exception:  # noqa: BLE001 - 目录读不到就跳过，不影响内置扫描
             catalog_items = []
+        configured_cids = {
+            str(t.get("catalog_id") or t.get("generic_id") or "")
+            for t in self._terminals.values()
+        }
         for entry in catalog_items:
             if entry.get("supported") or not entry.get("can_generic"):
                 continue
@@ -1310,12 +1411,10 @@ class LauncherWindow(QMainWindow):
             if not cid or not gbin:
                 continue
             key = f"generic:{cid}"
-            if key in installed:
+            if key in installed or cid in configured_cids:
                 continue
-            # 已经写进 bridges.json 的（上面 provider=generic 那一轮）不重复列
-            if any(str(t.get("catalog_id") or "") == cid for t in self._terminals.values()):
-                continue
-            hit = _which(gbin)
+            # 与网页端同一口径：list_all() 的 path 已含别名、包管理器目录、空壳 .cmd 校验
+            hit = str(entry.get("path") or "")
             if not hit:
                 continue
             installed[key] = {
@@ -1391,10 +1490,18 @@ class LauncherWindow(QMainWindow):
             return "未接入", self.theme["muted"], (
                 "本机已安装，但 bridges.json 里还没有它；"
                 "勾选后点「启动桥服务」会自动接入并启动")
-        rows = self._agents.get(provider) or []
+        is_generic = provider == "generic" or provider.startswith("generic:")
+        base_prov = "generic" if is_generic else provider
+        rows = list(self._agents.get(base_prov) or [])
+        term_name = str(term.get("name") or "").strip()
+        if is_generic and term_name:
+            rows = [r for r in rows if str(r.get("name") or "").strip() == term_name]
         if not self._online:
             return "已接入", self.theme["text2"], "平台未运行，无法判断在线状态"
         names = [str(r.get("name") or "") for r in rows if r.get("name")]
+        if is_generic and term_name and term_name not in names:
+            if str((self._workers.get(term_name) or {}).get("status") or "") == "online":
+                return "在线", self.theme["ok"], f"Worker「{term_name}」心跳正常"
         for name in names:
             if str((self._workers.get(name) or {}).get("status") or "") == "online":
                 return "在线", self.theme["ok"], f"Worker「{name}」心跳正常"
@@ -1448,20 +1555,37 @@ class LauncherWindow(QMainWindow):
             low = self._low_il
             busy = getattr(self, "_busy_state", False)
             # 平台、端口残留、或还有桥看护在跑时，「关闭平台与桥」都可点
-            running = (online is True or port_busy(8000)
-                       or self._live_supervisor() is not None)
+            running = (online is True or self._port_busy
+                       or self._supervisor_live is not None)
             self.btn_platform.setDisabled(low or busy or online is True)
             self.btn_shutdown.setDisabled(low or busy or not running)
             self.btn_console.setDisabled(online is not True)
 
-    @pyqtSlot(bool, dict, dict)
-    def _on_sample(self, online: bool, workers: dict, agents: dict):
+    def changeEvent(self, event):
+        if hasattr(self, "poller"):
+            self.poller.background_mode = bool(self.isMinimized() or not self.isActiveWindow())
+        super().changeEvent(event)
+
+    @pyqtSlot(bool, bool, object, str, dict, dict)
+    def _on_sample(self, online: bool, port_in_use: bool, supervisor_info,
+                   health_db_dir: str, workers: dict, agents: dict):
         """后台线程的采样结果 —— 这里只做 UI 更新，绝不发网络请求。"""
-        try:
-            (STATE_DIR / "launcher_heartbeat.txt").write_text(
-                datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
-        except OSError:
-            pass
+        self.poller.background_mode = bool(self.isMinimized() or not self.isActiveWindow())
+        self._port_busy = bool(port_in_use)
+        self._supervisor_live = supervisor_info
+        if health_db_dir and health_db_dir != self._data_dir:
+            # 平台实际用的库目录可能被 RABBIT_DATA_DIR 改过：以它为准，
+            # 同时同步给轮询器，下次才能读到正确的 bridges.pid。
+            self._data_dir = health_db_dir
+            self.poller.data_dir = health_db_dir
+        now_mono = time.monotonic()
+        if online != self._online or now_mono - self._last_heartbeat_write >= 30.0:
+            self._last_heartbeat_write = now_mono
+            try:
+                (STATE_DIR / "launcher_heartbeat.txt").write_text(
+                    datetime.now().isoformat(timespec="seconds"), encoding="utf-8")
+            except OSError:
+                pass
         self._online = online
         self._workers = workers
         self._agents = agents
@@ -1491,6 +1615,21 @@ class LauncherWindow(QMainWindow):
             fh.close()  # 子进程持有自己的句柄，父进程这份可以关
         return proc
 
+    def _check_python_quiet(self) -> tuple[bool, str]:
+        if LauncherWindow._python_ok:
+            return True, ""
+        try:
+            r = subprocess.run([PYTHON, "-c", "import sys; print(sys.version_info[:2])"],
+                               capture_output=True, text=True, timeout=8,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            if r.returncode == 0:
+                LauncherWindow._python_ok = True
+                return True, ""
+            why = (r.stderr or r.stdout or "").strip()[:200]
+        except (OSError, subprocess.SubprocessError) as exc:
+            why = f"{type(exc).__name__}: {exc}"
+        return False, why
+
     def _start_platform(self):
         if platform_online():
             self._log("平台已在运行，无需重复启动。")
@@ -1503,22 +1642,113 @@ class LauncherWindow(QMainWindow):
             self._log("8000 端口已被占用，但 /api/health 不通 —— "
                       "可能是残留的旧平台实例或其它程序。")
             self._log("    查看占用：netstat -ano -p tcp | findstr :8000")
-            self._log("    先点「关闭平台与桥」或运行「一键关闭.bat」，再试一次。")
+            self._log("    先点「关闭平台与桥」或运行「python tools/stop_all.py」，再试一次。")
             QMessageBox.warning(
                 self, "端口被占用",
                 "8000 端口已有程序在监听，但健康检查失败。\n\n"
                 "多半是上一个平台实例没退干净。\n"
-                "先点「关闭平台与桥」，或运行「一键关闭.bat」。")
+                "先点「关闭平台与桥」，或运行「python tools/stop_all.py」。")
             return
-        if not self._ensure_python():
+        if self._platform_prep_worker is not None and self._platform_prep_worker.isRunning():
             return
-        data_dir, note = self._pick_data_dir()
+        self._busy(True)
+        self._log("正在校验运行环境与数据库状态……")
+
+        def _prep() -> dict:
+            py_ok, py_why = self._check_python_quiet()
+            if not py_ok:
+                return {"ok": False, "python_error": py_why}
+            # 注意：后台线程不碰 Qt 控件，日志统一带回主线程打印
+            project = ROOT / "data"
+            ok_exe, err_exe = _probe_writable(project)
+            if ok_exe:
+                data_dir, note, logs = str(project), "", ["  目录探测 项目 data → 可写"]
+            else:
+                ok_py, err_py = self._probe_child(project)
+                if ok_py:
+                    data_dir, note = str(project), ""
+                    logs = [f"  目录探测 项目 data → 本程序不可写（{err_exe}），但 python 可写，平台仍可用"]
+                else:
+                    data_dir, note, logs = "", "", [f"  目录探测 项目 data → 都不可写（exe: {err_exe}；python: {err_py}）"]
+            if not data_dir:
+                data_dir, note = self._pick_data_dir_bg(logs)
+            heal = self._heal_db(data_dir)
+            return {"ok": True, "data_dir": data_dir, "note": note, "heal": heal, "logs": logs}
+
+        worker = _PlatformPrepWorker(_prep, self)
+        self._platform_prep_worker = worker
+        worker.done.connect(self._on_platform_prep_done)
+        worker.start()
+
+    def _pick_data_dir_bg(self, logs_out: list[str]) -> tuple[str, str]:
+        """后台线程版回退目录挑选（不直接写 Qt 日志控件）。"""
+        project = ROOT / "data"
+        env = os.environ
+        cands: list[tuple[Path, str]] = []
+        if env.get("LOCALAPPDATA"):
+            cands.append((Path(env["LOCALAPPDATA"]) / "RabbitAgents" / "data", "LOCALAPPDATA"))
+        if env.get("TEMP"):
+            cands.append((Path(env["TEMP"]) / "RabbitAgents" / "data", "TEMP"))
+        cands.append((Path.home() / "RabbitAgents" / "data", "用户主目录"))
+        seen = {str(project).lower()}
+        for d, label in cands:
+            key = str(d).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            ok_exe, err_exe = _probe_writable(d)
+            ok_py, err_py = (True, "") if ok_exe else self._probe_child(d)
+            if ok_exe:
+                logs_out.append(f"  目录探测 {label} → 可写")
+            elif ok_py:
+                logs_out.append(f"  目录探测 {label} → 本程序不可写（{err_exe}），但 python 可写")
+            else:
+                logs_out.append(f"  目录探测 {label} → 都不可写（exe: {err_exe}；python: {err_py}）")
+                continue
+            src, dst = project / "rabbit.db", d / "rabbit.db"
+            if src.is_file() and not dst.exists():
+                try:
+                    import shutil
+                    shutil.copy2(src, dst)
+                    for suffix in ("-wal", "-shm"):
+                        s = project / f"rabbit.db{suffix}"
+                        if s.is_file():
+                            shutil.copy2(s, d / f"rabbit.db{suffix}")
+                    return str(d), f"项目 data 不可用，已复制数据库到 {d}（{label}）"
+                except OSError as exc:
+                    return str(d), f"项目 data 不可用，改用 {label}：{d}（复制数据库失败：{type(exc).__name__}）"
+            return str(d), f"项目 data 不可用，改用 {label}：{d}"
+        return str(project), ("所有候选目录都写不进去 —— 本机写入被整体拦截。"
+                              "请用「start-platform.bat」从命令行启动平台，"
+                              "或双击 tools\\fix_permissions.bat 修复权限。")
+
+    @pyqtSlot(dict)
+    def _on_platform_prep_done(self, info: dict):
+        self._platform_prep_worker = None
+        if not info.get("ok"):
+            self._busy(False)
+            py_why = info.get("python_error")
+            if py_why is not None:
+                self._log(f"找不到可用的 Python（{PYTHON}）：{py_why}")
+                QMessageBox.critical(
+                    self, "缺少 Python",
+                    f"启动平台需要本机安装 Python 3.10+。\n\n"
+                    f"当前尝试的解释器：\n{PYTHON}\n\n"
+                    f"错误：{py_why}\n\n"
+                    f"装好 Python 后重新打开本程序即可。")
+            else:
+                err = str(info.get("error") or "未知错误")
+                self._log(f"启动前检查失败：{err}")
+                QMessageBox.warning(self, "启动检查失败", err)
+            return
+        for line in info.get("logs") or []:
+            self._log(line)
+        data_dir = str(info.get("data_dir") or self._data_dir)
         self._data_dir = data_dir
-        if note:
-            self._log(note)
-        heal = self._heal_db(data_dir)
-        if heal:
-            self._log(heal)
+        if info.get("note"):
+            self._log(str(info["note"]))
+        if info.get("heal"):
+            self._log(str(info["heal"]))
         env = {"RABBIT_DATA_DIR": data_dir, "PYTHONUNBUFFERED": "1",
                "PYTHONIOENCODING": "utf-8"}
         self._log(f"启动平台：{PYTHON} run.py --no-browser")
@@ -1527,12 +1757,12 @@ class LauncherWindow(QMainWindow):
         try:
             proc = self._spawn_platform(env)
         except OSError as exc:
+            self._busy(False)
             self._log(f"直接启动失败：{type(exc).__name__}: {exc}")
             self._start_platform_via_shell()
             return
         self._platform_proc = proc
         self._log(f"平台进程已启动（PID {proc.pid}），等待健康检查……")
-        self._busy(True)
         self._wait_tries = 0
         QTimer.singleShot(700, lambda: self._wait_platform(proc))
 
@@ -1586,7 +1816,7 @@ class LauncherWindow(QMainWindow):
             hint = ("\n\n日志里是写盘被拒。若启动器本身不是 Low 权限，"
                     "请双击 tools\\fix_permissions.bat 修复目录权限。")
         elif "address already in use" in low_tail or "10048" in low_tail:
-            hint = "\n\n8000 端口已被占用：先停止旧实例，或运行「一键关闭.bat」。"
+            hint = "\n\n8000 端口已被占用：先停止旧实例，或运行「python tools/stop_all.py」。"
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Critical)
         box.setWindowTitle("平台启动失败")
@@ -1675,10 +1905,11 @@ class LauncherWindow(QMainWindow):
             prog, arg = str(host), str(target)
         else:
             prog, arg = str(target), ""
+        ps_esc = lambda s: str(s).replace("'", "''")
         script = (
             '$ErrorActionPreference="Stop";'
             '$sh=New-Object -ComObject Shell.Application;'
-            f"$sh.ShellExecute('{prog}','{arg}','{ROOT}','open',0);"
+            f"$sh.ShellExecute('{ps_esc(prog)}','{ps_esc(arg)}','{ps_esc(ROOT)}','open',0);"
             'Write-Output "LAUNCHED"'
         )
         try:
@@ -1773,7 +2004,13 @@ class LauncherWindow(QMainWindow):
             return
         try:
             from backend import discovery
-            sync = discovery.ensure_terminals(selected)
+            builtin_selected = [
+                p for p in selected
+                if p != "generic" and not p.startswith("generic:")
+            ]
+            sync = discovery.ensure_terminals(builtin_selected) if builtin_selected else {
+                "added": [], "skipped": [], "ids": {}, "error": "",
+            }
         except Exception as exc:  # noqa: BLE001
             self._log(f"同步终端表失败：{type(exc).__name__}: {exc}")
             return
@@ -1786,7 +2023,7 @@ class LauncherWindow(QMainWindow):
         self._terminals = self._load_terminals()
         self._update_rows()
         self._update_summary()
-        ids = [str(sync.get("ids", {}).get(p) or self._terminals.get(p, {}).get("id") or p)
+        ids = [str(self._terminals.get(p, {}).get("id") or sync.get("ids", {}).get(p) or p)
                for p in selected]
         names = [str(self.agents.get(p, {}).get("name") or p) for p in selected]
         self._log(f"启动桥：{', '.join(names)}")
@@ -1938,7 +2175,16 @@ class LauncherWindow(QMainWindow):
     def _rebuild(self):
         if self._guard_pending_setup():
             return
-        missing = [i["name"] for i in self.agents.values() if not i["ok"]]
+        # 将要被移除的终端以「本机实际没装」为准（与 discovery 同一口径）。
+        # 以前用 self.agents 里 ok=False 的条目：那份是界面表格的缓存，
+        # 可能是上一次扫描的旧快照（刚卸载/刚装都还没刷新）。
+        try:
+            from backend import discovery
+            found = discovery.discover()
+            missing = [str((v or {}).get("name") or k)
+                       for k, v in found.items() if not (v or {}).get("ok")]
+        except Exception:  # noqa: BLE001 - 扫不到就退回界面上的 ok 字段
+            missing = [i["name"] for i in self.agents.values() if not i["ok"]]
         extra = (f"\n\n本机未安装（会从终端表移除）：{'、'.join(missing)}" if missing else "")
         reply = QMessageBox.question(
             self, "确认重建",
@@ -2052,6 +2298,14 @@ class LauncherWindow(QMainWindow):
             self.poller.stop()
         except AttributeError:
             pass
+        # 等待所有在飞的停止/预检工作线程收尾，防止 PyQt5 报 QThread Destroyed while running
+        active_workers = list(getattr(self, "_stop_workers", []))
+        prep = getattr(self, "_platform_prep_worker", None)
+        if prep is not None:
+            active_workers.append(prep)
+        for w in active_workers:
+            if w is not None and w.isRunning():
+                w.wait(5000)
         # 平台默认保持运行：启动器只是「启动中心」，退出不该把服务带走。
         event.accept()
 
@@ -2108,6 +2362,32 @@ def main() -> int:
     launcher_icon = _launcher_icon()
     if not launcher_icon.isNull():
         app.setWindowIcon(launcher_icon)
+    if "--self-test" in sys.argv:
+        # 打包产物冒烟自检：验证 Qt 控件初始化、图标加载，以及从项目目录动态加载 backend/tools。
+        # 这里必须把**真正会用到的**运行时模块都 import 一遍 —— 打包时 backend/tools
+        # 被排除、只按需动态加载，它们的标准库依赖靠 build_launcher 白名单手动维护。
+        # 曾经漏了 concurrent.futures：源码跑得好好的，exe 里点「探测新 CLI」直接崩，
+        # 而当时的自检只查 backend.catalog，完全没发现。
+        import backend.catalog as _cat
+        import backend.discovery as _disc  # noqa: F401 - 只要能被 import 即可
+        from tools import probe_protocol as _probe  # noqa: F401
+        from tools import _runtime as _rt
+
+        self_test_error = ""
+        try:
+            # 走一遍探针最关键的零依赖路径（不执行任何外部 CLI）。
+            _rt.cli_argv("--self-test-placeholder")
+        except Exception as exc:  # noqa: BLE001 - 自检要把原因带出来，不能静默退出
+            self_test_error = f"{type(exc).__name__}: {exc}"
+        win = LauncherWindow()
+        win.poller.stop()
+        cat_file = str(Path(_cat.__file__).resolve())
+        win.close()
+        if "_internal" in cat_file.lower():
+            raise RuntimeError(f"backend 仍从冻结包加载而非项目源码：{cat_file}")
+        if self_test_error:
+            raise RuntimeError(f"运行时工具不可用（打包缺标准库？）：{self_test_error}")
+        return 0
     win = LauncherWindow()
     win.show()
     return app.exec_()

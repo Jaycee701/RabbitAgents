@@ -61,6 +61,16 @@ def _candidate_paths(provider: str, cli: str) -> list[Path]:
     return out
 
 
+def _same_path(a, b) -> bool:
+    """两条路径是否指同一个文件（大小写、正/反斜杠都不敏感）。"""
+    def norm(v) -> str:
+        try:
+            return str(Path(v)).replace("/", "\\").rstrip("\\").lower()
+        except (TypeError, ValueError, OSError):
+            return str(v or "").strip().replace("/", "\\").rstrip("\\").lower()
+    return bool(a) and bool(b) and norm(a) == norm(b)
+
+
 def discover() -> dict:
     """扫描本机，返回每个 provider 的发现结果。零副作用、零网络、零执行。"""
     found: dict[str, dict] = {}
@@ -74,13 +84,14 @@ def discover() -> dict:
                       or env.get(f"RABBIT_CLI_{provider.upper()}")
                       or "").strip()
         for cand in _candidate_paths(provider, cli):
-            try:
-                if cand.is_file():
-                    path = str(cand)
-                    source = "configured" if configured and str(cand) == configured else "system"
-                    break
-            except OSError:
-                continue
+            # cli_usable 除了 is_file 还会识别卸载残留的空壳 .cmd（入口 js/exe 已删）
+            if catalog.cli_usable(cand):
+                path = str(cand)
+                # .env 里手写的路径可能用正斜杠（D:/x/dsh.exe），直接比字符串
+                # 会判成 system —— 界面就分不清「用户配的」还是「碰巧扫到的」。
+                source = ("configured" if configured
+                          and _same_path(cand, configured) else "system")
+                break
         found[provider] = {
             "provider": provider,
             "name": name,

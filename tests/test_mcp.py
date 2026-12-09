@@ -253,6 +253,7 @@ class TestSseTransport(unittest.TestCase):
 
         db.init_db()
         cls.sse_clients: list[queue.Queue] = []
+        cls._stop = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
@@ -269,7 +270,7 @@ class TestSseTransport(unittest.TestCase):
                 self.wfile.write(b"event: endpoint\ndata: ?sessionId=test-session\n\n")
                 self.wfile.flush()
                 try:
-                    while True:
+                    while not cls._stop.is_set():
                         try:
                             msg = q.get(timeout=0.2)
                         except queue.Empty:
@@ -299,15 +300,21 @@ class TestSseTransport(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             cls.port = int(sock.getsockname()[1])
         cls.server = ThreadingHTTPServer(("127.0.0.1", cls.port), Handler)
+        # 流式连接是长连接：若 handler 线程不是 daemon，shutdown 后仍会等它
+        # 读到 EOF，测试进程于是挂在这里退不出去。
+        cls.server.daemon_threads = True
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
         cls.thread.start()
 
     @classmethod
     def tearDownClass(cls):
+        # 先让 handler 的推流循环退出、并关掉客户端会话，再关服务器：
+        # 否则 server.shutdown() 要等 SSE 长连接断开（永远不断）。
+        cls._stop.set()
+        if getattr(cls, "sid", ""):
+            mcp.close_session(cls.sid)
         cls.server.shutdown()
         cls.server.server_close()
-        if hasattr(cls, "sid"):
-            mcp.close_session(cls.sid)
         cls.thread.join(timeout=3)
 
     def test_discover_and_call(self):

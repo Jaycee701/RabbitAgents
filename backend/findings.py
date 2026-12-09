@@ -152,6 +152,13 @@ def from_result(result: dict) -> list[dict]:
     return from_text(str(result.get("output") or ""))
 
 
+# evidence 里只描述「平台引用」的元数据键：不算原始请求/响应证据。
+_EVIDENCE_META_KEYS = frozenset({
+    "source_task_ids", "task_id", "task_ids", "agent_ids", "agent_id",
+    "title", "task_title", "capability", "source", "sources",
+})
+
+
 def has_evidence(item: dict) -> bool:
     """这条 finding 有没有「原始请求/响应」级别的证据（不只是平台引用）。"""
     if not isinstance(item, dict):
@@ -161,8 +168,19 @@ def has_evidence(item: dict) -> bool:
         if isinstance(evidence, str) and evidence.strip():
             return True
         if isinstance(evidence, dict):
-            if any(str(v or "").strip() for v in evidence.values()):
-                return True
+            # evidence 里常常混着平台元数据（source_task_ids / agent_ids / title…）：
+            # 它们只说明「这条结论是谁在哪条任务上得到的」，不是原始证据。
+            # 以前只要有任意非空值就算「有证据」，于是 unverified() 永远返回空 ——
+            # 复核队列整条链路都被这几把元数据键堵死了。
+            for k, v in evidence.items():
+                if str(k) in _EVIDENCE_META_KEYS:
+                    continue
+                if isinstance(v, str) and v.strip():
+                    return True
+                if isinstance(v, (list, dict)) and v:
+                    return True
+                if v not in (None, "", False, 0):
+                    return True
         if isinstance(evidence, list):
             for entry in evidence:
                 if isinstance(entry, str) and entry.strip():

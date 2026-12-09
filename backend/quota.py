@@ -51,9 +51,16 @@ def record(
 
 
 def task_tokens(task_id: str) -> int:
-    """单个任务的累计 token（llm_usage 口径，跨多次尝试）。"""
+    """单个任务的累计 token（llm_usage 口径，跨多次尝试）。
+
+    优先用 ``total_tokens``（归一后的总额，含缓存读/写）；只有它为 0
+    （老数据 / 不报总额的执行）才回退到 prompt + completion。
+    以前只加 prompt + completion：Anthropic 这类把缓存读写单列的口径会被低计
+    5–20 倍，预算熔断形同虚设。
+    """
     row = db.q1(
-        "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS n FROM llm_usage WHERE task_id=?",
+        "SELECT COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens "
+        "ELSE prompt_tokens + completion_tokens END), 0) AS n FROM llm_usage WHERE task_id=?",
         (task_id,),
     )
     return int((row or {}).get("n") or 0)
@@ -61,7 +68,8 @@ def task_tokens(task_id: str) -> int:
 
 def project_tokens(project_id: str) -> int:
     row = db.q1(
-        "SELECT COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS n FROM llm_usage WHERE project_id=?",
+        "SELECT COALESCE(SUM(CASE WHEN total_tokens > 0 THEN total_tokens "
+        "ELSE prompt_tokens + completion_tokens END), 0) AS n FROM llm_usage WHERE project_id=?",
         (project_id,),
     )
     return int((row or {}).get("n") or 0)

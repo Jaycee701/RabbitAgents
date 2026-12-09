@@ -93,7 +93,8 @@ Usage: grok [OPTIONS] [PROMPT]... [COMMAND]
 """
 
     def test_grok_single_flag(self):
-        self.assertEqual(pp._detect_noninteractive_flag(self.GROK_HELP), "-p")
+        # `-p, --single` 取长标志：读起来更清楚，也不用猜某个短标志会不会改义
+        self.assertEqual(pp._detect_noninteractive_flag(self.GROK_HELP), "--single")
 
     def test_plain_cli_has_no_flag(self):
         help_text = "Usage: tool [opts] <prompt>\n\n  -h, --help     Print help\n"

@@ -91,7 +91,13 @@ class RabbitMaster:
 
     def _commit_plan(self, project: dict, plan: dict, reason: str, goal: str) -> dict:
         """校验并落库一份计划。主 Agent 给的与平台自拟的都走这里。"""
-        result = decomposer.apply_plan(project, plan, reason=reason)
+        # 「方案待确认」的暂停必须在**同一个事务**里写：否则任务已 Ready、
+        # 项目还没变 Paused 的那一小段里，拉取型 Worker 会直接把任务领走，
+        # 用户看到确认框时活已经在跑了（实测烧掉过 $3）。
+        needs_confirm = str(db.get_setting("orchestrator.plan_confirm", "false") or "").lower() in (
+            "1", "true", "yes", "on")
+        result = decomposer.apply_plan(project, plan, reason=reason,
+                                      pause_for_confirm=needs_confirm)
         if result.get("cycle"):
             bus.publish(
                 "plan.cycle",
@@ -163,11 +169,8 @@ class RabbitMaster:
         # 2026-11-13 实测：19 个任务自动开跑，用户发现方向不对取消时已经烧掉 $3。
         # 默认关闭：开启后每次规划都要人工放行，会改变「建项目即开跑」的默认体验，
         # 所以交给设置页显式打开（orchestrator.plan_confirm=true）。
-        if str(db.get_setting("orchestrator.plan_confirm", "false") or "").lower() in (
-                "1", "true", "yes", "on"):
+        if needs_confirm:
             steps = len(plan.get("steps") or [])
-            db.x("UPDATE projects SET status='Paused', paused_reason=?, updated_at=? WHERE id=?",
-                 (f"方案待确认：已拆出 {steps} 个任务，确认后开始执行", db.now(), project["id"]))
             bus.publish(
                 "plan.awaiting_confirm",
                 f"计划已生成（{steps} 个任务），等待确认后执行",

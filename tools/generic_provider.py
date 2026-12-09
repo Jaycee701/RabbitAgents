@@ -83,12 +83,28 @@ def _read() -> dict:
     return data
 
 
+_SAVE_LOCK = __import__("threading").Lock()
+
+
 def _save(data: dict) -> None:
     """原子替换：同目录临时文件 + os.replace，写一半断电也不会坏配置。"""
-    PROVIDERS_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = PROVIDERS_PATH.with_name(PROVIDERS_PATH.name + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, PROVIDERS_PATH)
+    import os
+    import tempfile
+
+    with _SAVE_LOCK:
+        PROVIDERS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=PROVIDERS_PATH.name + ".", suffix=".tmp",
+                                        dir=str(PROVIDERS_PATH.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            os.replace(tmp_name, PROVIDERS_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def validate(gid: str, cfg: dict) -> dict:
@@ -179,14 +195,97 @@ def list_all() -> dict:
     return {"providers": out, "path": str(PROVIDERS_PATH)}
 
 
+def _catalog_mod():
+    """懒加载 backend.catalog；拿不到就返回 None。
+
+    为什么不能顶层 import：`backend/catalog.py` 会从路径动态加载本模块
+    （见 catalog._generic），顶层反向 import 会绕成一个环。这里只在真正
+    需要「非 PATH 目录 / 空壳 .cmd 校验」时试一次，失败就退回纯 which。
+    """
+    try:
+        from backend import catalog as _cat
+        return _cat
+    except Exception:  # noqa: BLE001 - 独立运行/裁剪环境下拿不到目录就不强求
+        return None
+
+
+def _usable(path) -> bool:
+    """候选文件是否真能执行：优先用 catalog.cli_usable（认空壳 .cmd）。"""
+    p = Path(path)
+    cat = _catalog_mod()
+    if cat is not None:
+        try:
+            return bool(cat.cli_usable(p))
+        except Exception:  # noqa: BLE001 - 目录侧出错不该让命令拼装失败
+            pass
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def _fallback_bin(bin_: str, cfg: dict) -> str:
+    """PATH 上找不到时，去包管理器目录与目录项自己的安装习惯里再找一遍。
+
+    只做 is_file / 空壳判定，不执行任何东西。刚装完还没刷新 PATH
+    （资源管理器未重启）是这一步存在的主要理由。
+    """
+    cat = _catalog_mod()
+    if cat is None:
+        return ""
+    gid = str(cfg.get("id") or "").strip()
+    if gid:
+        entry = next((e for e in cat.catalog() if str(e.get("id")) == gid), None)
+        if entry and bin_.lower() in [n.lower() for n in cat._cli_names(entry)]:
+            try:
+                hit = cat._find_cli(entry)
+            except Exception:  # noqa: BLE001
+                hit = ""
+            if hit:
+                return hit
+    dirs = list(cat._package_manager_dirs())
+    npm_dir = cat._npm_bin_dir()
+    if npm_dir is not None:
+        dirs.insert(0, npm_dir)
+    for d in dirs:
+        for suffix in cat._EXE_SUFFIXES:
+            cand = Path(d) / f"{bin_}{suffix}"
+            if _usable(cand):
+                return str(cand)
+    return ""
+
+
 def resolve_bin(cfg: dict) -> str:
-    """把 bin 解析成可执行路径。含路径分隔符就按路径认，否则查 PATH。"""
+    """把 bin 解析成可执行路径。含路径分隔符就按路径认，否则查 PATH。
+
+    与网页端/启动器同一口径：PATH 上命中空壳 .cmd 时继续往下找，找不到再
+    退到包管理器目录 —— 否则「卸载残留的空壳」会被当成可用，直到派单才报错。
+    """
     bin_ = str(cfg.get("bin") or "")
     if not bin_:
         return ""
     if os.sep in bin_ or (os.altsep and os.altsep in bin_):
-        return bin_ if Path(bin_).is_file() else ""
-    return shutil.which(bin_) or ""
+        return bin_ if _usable(bin_) else ""
+    found = shutil.which(bin_) or ""
+    if found and not _broken_shim(found):
+        return found
+    return _fallback_bin(bin_, cfg)
+
+
+def _broken_shim(found: str) -> bool:
+    """which 命中的 .cmd/.bat 是否只是空壳。
+
+    只对真实存在的 .cmd/.bat 判定：非 shim 的 which 结果（以及测试里 mock 出来
+    的假路径）一律当成可用，避免把「能找到」变成「必须能 stat」。
+    """
+    if not found.lower().endswith((".cmd", ".bat")):
+        return False
+    try:
+        if not Path(found).is_file():
+            return False
+    except OSError:
+        return False
+    return not _usable(found)
 
 
 def argv_for(cfg: dict, prompt: str) -> tuple[list[str], str | None]:

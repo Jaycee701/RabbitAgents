@@ -21,9 +21,9 @@
     const dag = STATE.dag;
     if (!dag || !Array.isArray(dag.nodes)) return null;
     const edges = dag.edges || [];
-    const nodes = dag.nodes.filter((n) =>
-      n.capability !== "planning" &&
-      edges.some((e) => e.from === n.id || e.to === n.id));
+    // 不要用「有边才画」过滤：单任务项目、或者主 Agent 拆出一批平行任务
+    // （彼此无依赖）时，图会直接变成空白 —— 用户以为流程图画不出来。
+    const nodes = dag.nodes.filter((n) => n.capability !== "planning");
     const ids = new Set(nodes.map((n) => n.id));
     return {
       nodes,
@@ -129,7 +129,8 @@
       </g>`;
 
     const boxes = nodes.map((n) => `
-      <g>
+      <g ${actAttr("openTask", [n.id])} style="cursor:pointer" data-task-id="${esc(n.id)}">
+        <title>${esc(n.title || "")} · 点击看任务详情</title>
         <rect x="${n._x}" y="${n._y}" width="${NW}" height="${NH}" rx="12"
           fill="${fill(n.status)}" stroke="${glow(n.status)}" stroke-width="1.1"/>
         <circle cx="${n._x + 17}" cy="${n._y + 19}" r="4.5" fill="${glow(n.status)}"/>

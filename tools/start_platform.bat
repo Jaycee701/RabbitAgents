@@ -54,8 +54,10 @@ python -u "%~dp0..\run.py"
 echo.
 echo   [platform exited] press any key to close this window.
 pause >nul
-exit /b 0
+REM 把 run.py 的退出码传回调用方：以前无论平台是崩溃还是正常退出都返回 0，
+REM 启动器和计划任务都看不出「平台根本没起来」。
+exit /b %ERRORLEVEL%
 
 :run_hidden
 python -u "%~dp0..\run.py" >> "%LOGFILE%" 2>&1
-exit /b 0
+exit /b %ERRORLEVEL%

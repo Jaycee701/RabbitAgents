@@ -176,10 +176,17 @@ class EventBus:
                 # 再探一次，确认后面确实还有（而不是刚好取完）。游标必须用
                 # **保留集的末尾 id**：裁掉的那截已经把 cursor 推过去了，
                 # 用页末 id 探测会永远落空、truncated 恒 False。
-                probe = db.q1(
-                    "SELECT id FROM events WHERE id>? LIMIT 1",
-                    (int(out[-1].get("id") or 0),),
-                )
+                last_id = int(out[-1].get("id") or 0)
+                if project_id:
+                    probe = db.q1(
+                        "SELECT id FROM events WHERE project_id=? AND id>? LIMIT 1",
+                        (project_id, last_id),
+                    )
+                else:
+                    probe = db.q1(
+                        "SELECT id FROM events WHERE id>? LIMIT 1",
+                        (last_id,),
+                    )
                 return out, bool(probe)
             if len(rows) < page:
                 return out, False

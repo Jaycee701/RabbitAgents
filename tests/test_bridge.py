@@ -367,7 +367,7 @@ class TestArgv(unittest.TestCase):
         self.assertIn("--json", argv)
 
     def test_codebuddy_disables_tools_by_default(self):
-        argv = ba.provider_argv("codebuddy", "做点事", argv_args())
+        argv = ba.provider_argv("codebuddy", "做点事", argv_args(cb_bin="C:/mock/codebuddy.js"))
         self.assertIn("--output-format", argv)
         self.assertIn("json", argv)
         # --tools "" 表示全部禁用：外部 Agent 的工具调用不经过平台策略层，默认最小权限
@@ -375,7 +375,7 @@ class TestArgv(unittest.TestCase):
         self.assertEqual(argv[idx + 1], "")
 
     def test_codebuddy_port_is_configurable(self):
-        argv = ba.provider_argv("codebuddy", "x", argv_args(cb_port=29979))
+        argv = ba.provider_argv("codebuddy", "x", argv_args(cb_bin="C:/mock/codebuddy.js", cb_port=29979))
         self.assertEqual(argv[argv.index("--port") + 1], "29979")
 
     def test_unknown_provider_raises(self):

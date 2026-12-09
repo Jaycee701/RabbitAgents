@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -82,10 +83,19 @@ def main() -> int:
     print("  正在用一条极短请求确认凭据是否可用（不消耗多少额度）...")
     print()
     try:
+        # 与桥同一套干净环境：WorkBuddy 往环境里塞了 HTTP_PROXY，CLI 内部
+        # axios 在 setProxy 处会直接抛 TypeError，连验证都跑不完。
+        env = dict(os.environ)
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy",
+                    "ALL_PROXY", "all_proxy"):
+            env.pop(key, None)
+        env["CODEBUDDY_FORCE_LITE_WB_BUNDLE"] = "1"  # 桌面版只带 lite 产物
         r = subprocess.run(
             [cli, "-p", "只回复两个字：ok"],
             cwd=str(ROOT), capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=180,
+            stdin=subprocess.DEVNULL,  # 非交互模式必须断开 stdin，否则等 EOF
+            env=env,
         )
         out = ((r.stdout or "") + (r.stderr or "")).strip()
     except subprocess.TimeoutExpired:
@@ -96,7 +106,8 @@ def main() -> int:
         return 1
 
     low = out.lower()
-    if "未登录" in out or "not logged in" in low or "unauthorized" in low or "401" in low:
+    if ("未登录" in out or "not logged in" in low or "unauthorized" in low
+            or "authentication required" in low or "/login" in low or "401" in low):
         print("× 仍未登录。常见原因：")
         print("   · 授权没走完就退出了终端")
         print("   · 浏览器授权页被代理拦截")

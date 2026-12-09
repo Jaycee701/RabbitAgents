@@ -3175,7 +3175,9 @@ html[data-theme="dark"] .np-mcp-item:has(input:checked) { background: var(--acce
 /* ---- 节点详情浮卡：绝对定位在画布内，不再挤占宽度 ---- */
 .ag-canvas { position: relative; }
 .ag-popover.ag-side {
-  position: fixed; z-index: 200; width: 320px; max-width: calc(100vw - 24px);
+  /* 40：必须低于 .modal-wrap（60）。以前写 200，打开任务/报告弹窗时
+     图上那张遗留的浮卡会盖在弹窗上面。 */
+  position: fixed; z-index: 40; width: 320px; max-width: calc(100vw - 24px);
   max-height: calc(100vh - 24px); overflow-y: auto; flex: none; padding: 0;
   border: 1px solid var(--line-2); box-shadow: 0 12px 32px rgba(0,0,0,.35);
   animation: agPopIn 140ms ease-out;

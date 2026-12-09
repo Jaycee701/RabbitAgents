@@ -93,9 +93,11 @@ async function saveQuota() {
   // 零限制模式下预算输入框被隐藏，不能再去取 .value（会 null 报错）
   const budget = $("#quota-budget");
   if (budget) body["quota.project_token_budget"] = budget.value;
-  await api("/api/settings", { method: "PUT", body });
-  toast("报告设置已保存");
-  await renderSettings();
+  try {
+    await api("/api/settings", { method: "PUT", body });
+    toast("报告设置已保存");
+    await renderSettings();
+  } catch (e) { toast(`保存失败：${e.message || e}`, "err"); }
 }
 
 // 每个 MCP Server 一张卡，工具默认收起、点一下展开（137 个工具平铺会糊成一片）。
@@ -185,6 +187,9 @@ function mcpServerCard(s, allow) {
       ? tools.map((t) => `<div class="mcp-tool" title="${esc((t.description||"").slice(0,200))}">
           <span class="mono">${esc(t.name)}</span>
           <span class="muted">${esc((t.description || "").slice(0, 70))}</span>
+          <button class="btn small ghost" style="margin-left:auto;flex:none"
+            ${actAttr("mcpTestCallModal", [s.id, s.name, t.name])}
+            title="带自定义参数调一次（仍走黑名单 / 限速 / 风险审批）">试调用</button>
         </div>`).join("")
       : `<div class="empty">没有发现工具</div>`}</div>` : ""}
     ${allowOpen ? mcpAllowHtml(mine, s) : ""}
@@ -192,6 +197,8 @@ function mcpServerCard(s, allow) {
       ${mine ? `<button class="btn small${allowOpen ? " active" : ""}" title="主 Agent 规划时能看见的工具清单（仅此 Server）" ${actAttr("toggleMcpAllow", [s.id])}>Agent 可见 ${mine.count}${allowOpen ? " ▴" : " ▾"}</button>` : ""}
       <span class="spacer"></span>
       <button class="btn small" ${actAttr("refreshMcp", [s.id])}>刷新</button>
+      <button class="btn small" ${actAttr("toggleMcpEnabled", [s.id, !s.enabled])}
+        title="停用后它的工具不再提供给主 Agent，但仍保留登记（可随时启用）">${s.enabled ? "停用" : "启用"}</button>
       <button class="btn small" ${actAttr("removeMcp", [s.id])}>移除</button>
     </div>
   </div>`;
@@ -241,10 +248,16 @@ function refreshMcpView() {
 }
 
 async function renderIntegrationsPane(pane) {
-  const [mcpData, workerData] = await Promise.all([api("/api/mcp"), api("/api/workers")]);
+  // allowlist 必须一起取：mcpServerCard(s, allow) 的第二个参数是白名单数据，
+  // 直接 servers.map(mcpServerCard) 会把数组下标当成 allow 传进去，
+  // 结果「Agent 可见」按钮在设置页永远不出现。
+  const [mcpData, workerData, allow] = await Promise.all([
+    api("/api/mcp"), api("/api/workers"),
+    api("/api/mcp/allowlist").catch(() => null),
+  ]);
   const servers = mcpData.servers || [];
   const workers = workerData.workers || [];
-  const serverRows = servers.map(mcpServerCard).join("");
+  const serverRows = servers.map((s) => mcpServerCard(s, allow)).join("");
   const workerRows = workers.map((w) => `
     <div class="user-row">
       <span class="avatar" style="width:26px;height:26px;font-size:10px">${esc((w.name || "?").slice(0, 2))}</span>
@@ -380,6 +393,29 @@ document.addEventListener("change", (e) => {
   }
 });
 
+// 按空白切分命令行参数，但尊重引号（"a b" 算一个）。
+// 后端 add_server 收的是 string[]，不拆的话 "--root D:/data" 会变成
+// 一个带着空格的单一参数，stdio MCP 直接起不来。
+function splitCliArgs(text) {
+  const out = [];
+  let buf = "";
+  let quote = "";
+  for (const ch of String(text || "")) {
+    if (quote) {
+      if (ch === quote) quote = "";
+      else buf += ch;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (/\s/.test(ch)) {
+      if (buf) { out.push(buf); buf = ""; }
+    } else {
+      buf += ch;
+    }
+  }
+  if (buf) out.push(buf);
+  return out;
+}
+
 async function addMcp() {
   const name = $("#mcp-name").value.trim();
   const mode = $("#mcp-transport")?.value || "http";
@@ -389,7 +425,7 @@ async function addMcp() {
     const args = $("#mcp-args")?.value.trim() || "";
     if (!name || !command) { toast("服务器名与启动命令都要填", "warn"); return; }
     body.command = command;
-    body.args = args;
+    body.args = splitCliArgs(args);
   } else {
     // HTTP 与 SSE 都用 URL；SSE 端点填根路径（如 http://127.0.0.1:9876/），
     // sessionId 由网关自动从 SSE 流里的 endpoint 事件获取。
@@ -412,19 +448,99 @@ async function refreshMcp(id) {
   } catch (e) { toast(e.message, "err"); }
 }
 
+/** 启用 / 停用 MCP Server（PATCH /api/mcp/{id}）。 */
+async function toggleMcpEnabled(id, enabled) {
+  try {
+    const { server } = await api(`/api/mcp/${encodeURIComponent(id)}`, {
+      method: "PATCH", body: { enabled: !!enabled },
+    });
+    toast(server && server.enabled ? "已启用" : "已停用（工具不再提供给主 Agent）",
+      server && server.enabled ? "ok" : "warn");
+    await refreshMcpView();
+  } catch (e) {
+    toast(`切换失败：${e.message || e}`, "err");
+  }
+}
+
+/* ---- 试调用：带自定义 JSON 参数调一次工具 ----
+   以前只能到项目里建一条 mcp: 任务才能验证工具通不通；这里给一个直接入口。
+   注意它和其他调用走同一条路：黑名单 / 限速 / 风险审批都要过。 */
+function mcpTestCallModal(sid, sname, tool) {
+  showModal(`
+    <div class="modal-head"><h2>试调用 · ${esc(tool)}</h2>
+      <button class="x-btn" ${actAttr("closeModal")}>×</button></div>
+    <div class="modal-body">
+      <div class="muted" style="font-size:11.5px;margin-bottom:10px">
+        Server <b>${esc(sname || "")}</b> · 参数按工具 inputSchema 填 JSON
+      </div>
+      <div class="field"><label>参数（JSON 对象）</label>
+        <textarea id="mtc-args" class="policy-editor mono" rows="8" spellcheck="false">{}</textarea></div>
+      <div id="mtc-out" class="cat-probe-result" hidden></div>
+      <p class="cat-hint">调用会记一条流量留痕；失败同样留痕（「试过但挂了」与「没试」要分得清）。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" ${actAttr("closeModal")}>关闭</button>
+      <button class="btn primary" ${actAttr("runMcpTestCall", [sid, tool])}>执行调用</button>
+    </div>`);
+}
+
+async function runMcpTestCall(sid, tool) {
+  const out = $("#mtc-out");
+  const raw = ($("#mtc-args")?.value || "").trim() || "{}";
+  let args;
+  try {
+    args = JSON.parse(raw);
+  } catch (e) {
+    toast(`参数不是合法 JSON：${e.message}`, "err");
+    return;
+  }
+  if (Array.isArray(args) || typeof args !== "object" || args === null) {
+    toast("参数必须是 JSON 对象（形如 {\"url\":\"http://…\"}）", "err");
+    return;
+  }
+  if (out) {
+    out.hidden = false;
+    out.className = "cat-probe-result probing";
+    out.textContent = "正在调用…（远端的慢工具可能要几十秒）";
+  }
+  try {
+    const r = await api(`/api/mcp/${encodeURIComponent(sid)}/call`, {
+      method: "POST", body: { tool, arguments: args },
+    });
+    if (out) {
+      out.hidden = false;
+      out.className = `cat-probe-result ${r && r.ok === false ? "warn" : "ok"}`;
+      out.innerHTML = `<div style="font-size:11.5px;margin-bottom:6px">`
+        + `结果：<b>${r && r.ok === false ? "失败（isError）" : "成功"}</b> · `
+        + `${esc(String((r && r.output) || "").length)} 字符</div>`
+        + `<pre style="max-height:300px;overflow:auto;white-space:pre-wrap;margin:0">${esc((r && r.output) || "（无输出）")}</pre>`;
+    }
+  } catch (e) {
+    if (out) {
+      out.hidden = false;
+      out.className = "cat-probe-result err";
+      out.textContent = `调用失败：${e.message || e}`;
+    }
+  }
+}
+
 async function removeMcp(id) {
   if (!confirm("移除该 MCP Server？其工具将立即从可选能力中消失。")) return;
-  await api(`/api/mcp/${id}`, { method: "DELETE" });
-  STATE.MCP_EXPANDED.delete(id);
-  toast("已移除", "warn");
-  await refreshMcpView();
+  try {
+    await api(`/api/mcp/${id}`, { method: "DELETE" });
+    STATE.MCP_EXPANDED.delete(id);
+    toast("已移除", "warn");
+    await refreshMcpView();
+  } catch (e) { toast(`移除失败：${e.message || e}`, "err"); }
 }
 
 async function removeWorker(id) {
   if (!confirm("移除该 Worker？未完成的任务会重新排队。")) return;
-  await api(`/api/workers/${id}`, { method: "DELETE" });
-  toast("已移除", "warn");
-  await renderSettings();
+  try {
+    await api(`/api/workers/${id}`, { method: "DELETE" });
+    toast("已移除", "warn");
+    await renderSettings();
+  } catch (e) { toast(`移除失败：${e.message || e}`, "err"); }
 }
 
 // -------- 交互动作 --------
@@ -446,10 +562,17 @@ async function relaunch(pid) {
 }
 
 async function cancelProject(pid) {
-  if (!confirm("确定取消该项目？未完成的任务会标记为 Cancelled。")) return;
-  await api(`/api/projects/${pid}/cancel`, { method: "POST", body: {} });
-  toast("项目已取消", "warn");
-  refresh(true); // 用户动作：看板要立刻变成 Cancelled
+  const input = window.prompt("取消项目原因（至少 4 个字，用于事后追溯）：", "用户手动取消");
+  if (input === null) return;
+  const reason = String(input || "").trim();
+  if (reason.length < 4) { toast("取消原因至少需要 4 个字", "warn"); return; }
+  try {
+    await api(`/api/projects/${encodeURIComponent(pid)}/cancel`, { method: "POST", body: { reason } });
+    toast("项目已取消", "warn");
+    refresh(true); // 用户动作：看板要立刻变成 Cancelled
+  } catch (e) {
+    toast(`取消失败：${e.message}`, "err");
+  }
 }
 
 // capability 分类词表（旧 ORCH_CAPS）已移除：子任务只写目标（goal），

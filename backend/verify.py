@@ -141,7 +141,7 @@ def stats(project_id: str) -> dict:
 
 
 def mark_verdict(finding_id: str, verdict: str, by: str = "",
-                 note: str = "", from_task: str = "") -> dict:
+                 note: str = "", from_task: str = "", verifier_id: str = "") -> dict:
     """记录裁决并流转状态。返回更新后的发现。
 
     verdict: verified（复现成功）/ rejected（不成立）。
@@ -158,7 +158,8 @@ def mark_verdict(finding_id: str, verdict: str, by: str = "",
         raise ValueError(f"状态 {cur} 不能直接变成 {verdict}（先 reset 或走 verifying）")
 
     # 交叉验证红线：验证者不能是发现者本人
-    if by and row.get("agent_id") and by == row.get("agent_id"):
+    finder_id = str(row.get("agent_id") or "")
+    if finder_id and ((verifier_id and verifier_id == finder_id) or (by and by == finder_id)):
         raise ValueError("验证者不能是发现者本人（自证不算验证）")
 
     now = db.now()
@@ -169,7 +170,7 @@ def mark_verdict(finding_id: str, verdict: str, by: str = "",
     )
     try:
         from . import events
-        events.publish(
+        events.bus.publish(
             f"finding.{verdict}",
             f"发现「{str(row.get('title'))[:40]}」裁决为 {verdict}"
             + (f"（验证者 {by}）" if by else ""),
@@ -219,15 +220,24 @@ STALE_HOURS = 24
 
 def reclaim_stale(project_id: str = "", hours: int | None = None) -> int:
     """把卡在 verifying 太久的发现打回 open，让它重新进队列。"""
+    from datetime import datetime, timedelta
+
     hours = STALE_HOURS if hours is None else max(1, int(hours))
-    cutoff = f"-{hours} hours"
-    sql = ("SELECT id, updated_at FROM findings WHERE status='verifying' "
-           "AND updated_at < datetime('now', ?)")
-    params: tuple = (cutoff,)
+    sql = "SELECT id, updated_at FROM findings WHERE status='verifying'"
+    params: tuple = ()
     if project_id:
         sql += " AND project_id=?"
-        params = (cutoff, project_id)
-    rows = db.q(sql, params)
+        params = (project_id,)
+    candidates = db.q(sql, params)
+    rows = []
+    for r in candidates:
+        try:
+            updated = datetime.fromisoformat(str(r.get("updated_at") or ""))
+            now_dt = datetime.now(updated.tzinfo)
+            if (now_dt - updated) > timedelta(hours=hours):
+                rows.append(r)
+        except (TypeError, ValueError):
+            continue
     for r in rows:
         db.x(
             "UPDATE findings SET status='open', verify_task_id='', verdict='', "
@@ -237,10 +247,10 @@ def reclaim_stale(project_id: str = "", hours: int | None = None) -> int:
     if rows:
         try:
             from . import events
-            events.publish(
+            events.bus.publish(
                 "finding.verify_reclaimed",
                 f"{len(rows)} 条发现的验证超时，已打回待验证队列",
-                project_id=project_id or (rows and ""), actor="Verifier", level="warn",
+                project_id=project_id or None, actor="Verifier", level="warn",
             )
         except Exception:  # noqa: BLE001
             pass

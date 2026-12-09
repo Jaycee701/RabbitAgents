@@ -164,7 +164,10 @@ def _norm_url(target: str, path: str = "/") -> str:
         target = "http://" + target
     parsed = urlparse(target)
     base = f"{parsed.scheme}://{parsed.netloc}"
-    return base + path
+    clean_path = str(path or "/")
+    if not clean_path.startswith("/"):
+        clean_path = "/" + clean_path
+    return base + clean_path
 
 
 # -------- 工具实现 --------
@@ -295,17 +298,21 @@ def tool_path_discover(payload: dict) -> dict:
         paths = paths[:max_paths]
 
     def _one(path: str):
+        import http.client
         try:
             res = _fetch(_norm_url(target, path), timeout=6)
-        except (urllib.error.URLError, socket.timeout, OSError):
+        except (urllib.error.URLError, socket.timeout, OSError, http.client.HTTPException, ToolError):
             return None
         if res["status"] < 400:
             return {"path": path, "status": res["status"], "length": len(res["body"])}
         return None
 
+    import contextvars
     found = []
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(paths) or 1))) as pool:
-        for item in pool.map(_one, paths):
+        futures = [pool.submit(contextvars.copy_context().run, _one, p) for p in paths]
+        for fut in futures:
+            item = fut.result()
             if item:
                 found.append(item)
     risky = [f for f in found if f["path"] in ("/.git/config", "/.env", "/admin")]
@@ -471,7 +478,8 @@ def tool_vuln_probe(payload: dict) -> dict:
             res = _request(url)
             location = ""
             if res:
-                location = str((res.get("headers") or {}).get("Location") or "")
+                hdrs = {k.lower(): v for k, v in (res.get("headers") or {}).items()}
+                location = str(hdrs.get("location") or "")
             if "example.org" in location:
                 _add(f"开放重定向：参数 {name}", "medium", f"参数 {name}",
                      f"Location 跟随到外部域名：{location}",
@@ -612,6 +620,8 @@ def tool_file_inventory(payload: dict) -> dict:
                 pass
             if len(samples) < 8:
                 samples.append(os.path.relpath(full, base))
+        if total >= 5000:
+            break
     return {
         "ok": True,
         "output": f"{base} 下 {total} 个文件，共 {round(size / 1024 / 1024, 2)} MB",
@@ -888,14 +898,18 @@ class HttpAgentRuntime:
         req = urllib.request.Request(
             endpoint, data=body, headers={"Content-Type": "application/json", "User-Agent": UA}, method="POST"
         )
+        timeout = max(5, db.setting_int("orchestrator.task_timeout", 30))
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         started = time.perf_counter()
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
         except (urllib.error.URLError, socket.timeout, OSError) as exc:
             raise AgentOffline(f"{agent['name']} 不可达：{type(exc).__name__}") from exc
         except json.JSONDecodeError as exc:
             raise ToolError(f"{agent['name']} 返回非 JSON") from exc
+        if not isinstance(data, dict):
+            raise ToolError(f"{agent['name']} 返回格式非 JSON 对象")
         latency = int((time.perf_counter() - started) * 1000)
         return {
             "ok": bool(data.get("ok", True)),

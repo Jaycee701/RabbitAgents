@@ -21,15 +21,24 @@ async function saveMemory() {
   const title = $("#mm-title").value.trim();
   const content = $("#mm-content").value.trim();
   if (!title) { toast("标题必填", "warn"); return; }
-  await api("/api/memories", { method: "POST", body: { title, content, kind: $("#mm-kind").value } });
-  closeModal(); toast("已写入（待审核）"); renderMemory();
+  try {
+    await api("/api/memories", { method: "POST", body: { title, content, kind: $("#mm-kind").value } });
+    closeModal(); toast("已写入（待审核）"); renderMemory();
+  } catch (e) {
+    // 未捕获的 async 异常会静默丢在控制台：用户只看到“点了没反应”
+    toast(`写入失败：${e.message || e}`, "err");
+  }
 }
 
 async function decideApproval(id, approve) {
-  await api(`/api/approvals/${id}/decide`, { method: "POST", body: { approve } });
-  toast(approve ? "已批准，任务恢复执行" : "已驳回", approve ? "ok" : "warn");
-  renderSecurity();
-  setTimeout(refresh, 600);
+  try {
+    await api(`/api/approvals/${id}/decide`, { method: "POST", body: { approve } });
+    toast(approve ? "已批准，任务恢复执行" : "已驳回", approve ? "ok" : "warn");
+    renderSecurity();
+    setTimeout(refresh, 600);
+  } catch (e) {
+    toast(`裁决失败：${e.message || e}`, "err");
+  }
 }
 
 // 设置控件已迁到 app-settings.js（set-tpl / set-plan-confirm 等），
@@ -210,6 +219,34 @@ async function route() {
 }
 
 let refreshTimer = null;
+
+/** 当前页有正在编辑的控件时，SSE 刷新不要整页重绘。
+ * 典型：Agent 池的接入表单、日志筛选框、任何 focus 在 #view 内的输入控件。
+ * 以前 SSE 一推就重绘，用户填到一半的名字会消失。 */
+function viewBusyForRefresh() {
+  const view = $("#view");
+  if (!view) return false;
+  if (view.querySelector(".cat-form:not([hidden])")) return true;
+  const active = document.activeElement;
+  if (!active || active === document.body) return false;
+  if (!view.contains(active)) return false;
+  const tag = String(active.tagName || "").toUpperCase();
+  return ["INPUT", "TEXTAREA", "SELECT"].includes(tag) || active.isContentEditable === true;
+}
+
+// 集合会话软刷新：保住滚动位置与展开的 <details>，只换内容。
+async function refreshConversationSoft() {
+  const box = $("#view");
+  const scrollTop = box ? box.scrollTop : 0;
+  const openIdx = box
+    ? [...box.querySelectorAll("details")].map((d, i) => (d.open ? i : -1)).filter((i) => i >= 0)
+    : [];
+  await renderConversation();
+  const after = $("#view");
+  if (!after) return;
+  after.scrollTop = scrollTop;
+  [...after.querySelectorAll("details")].forEach((d, i) => { d.open = openIdx.includes(i); });
+}
 // 已排队的刷新是「急」还是「慢」。
 //
 // 一次操作会同时从两条路触发刷新：SSE 推送（按事件类型分流）和动作函数
@@ -225,7 +262,6 @@ function refresh(immediate = false) {
   refreshPending = immediate ? "instant" : "slow";
   refreshTimer = setTimeout(async () => {
     refreshPending = null; // 定时器已消耗：后续调用重新参与优先级比较
-    refreshFails = 0;     // 本轮成功：清零连续失败计数
     // 拖拽进行中不重绘：整块 innerHTML 被替换会把正在拖的元素连同拖拽会话一起干掉
     if (DRAG.id) { refresh(); return; }
     try {
@@ -245,8 +281,9 @@ function refresh(immediate = false) {
         await renderReports({ soft: true });
         renderHeader();
       } else if (STATE.route === "assets") {
-        // 资产页：SSE 来了就重读当前选中项目，选中的项目不变
-        if (STATE.ASSET_PICK_PID) await loadAssetsIntoView(STATE.ASSET_PICK_PID);
+        // 资产页：SSE 来了就重读当前选中项目。soft 不先清空 #view，
+        // 也不会把 tab / 筛选关键词 / 展开行重置掉。
+        if (STATE.ASSET_PICK_PID) await loadAssetsIntoView(STATE.ASSET_PICK_PID, { soft: true });
         else await renderAssets();
         renderHeader();
       } else if (STATE.route === "graph") {
@@ -254,16 +291,29 @@ function refresh(immediate = false) {
         if (window.AttackGraph) window.AttackGraph.tick();
         renderHeader();
       } else if (STATE.route === "flow") {
+        // 流程图读的是 STATE.dag：不先重拉项目，跑得再勤也只是把旧快照
+        // 重画一遍（任务状态永远差一拍）。
+        try { await loadProjects(); } catch (e) { /* 拉不到就画旧快照 */ }
         if (window.TaskFlow) window.TaskFlow.tick();
         renderHeader();
-      } else if (["conversation", "agents", "security"].includes(STATE.route)) {
-        await VIEWS[STATE.route]();
+      } else if (STATE.route === "security") {
+        await renderSecurity();
+        renderHeader();
+      } else if (STATE.route === "agents") {
+        // 正在填表/改配置时不要整页重绘：把输入框冲掉等于让用户白填。
+        if (!viewBusyForRefresh()) {
+          await renderAgents();
+          renderHeader();
+        }
+      } else if (STATE.route === "conversation") {
+        await refreshConversationSoft();
         renderHeader();
       } else if (STATE.route === "dashboard") {
         renderDashboard();
       }
       // 有任务弹窗开着时，顺手把弹窗也跟上（只在状态变化时重画）
       await refreshOpenTask();
+      refreshFails = 0;     // 本轮成功：清零连续失败计数
     } catch (e) {
       // 静默避免刷屏，但不能永远静默：连续失败 5 次 toast 一次，
       // 否则后端 404/断供时用户只看到冻结的界面而无从知晓（2026-12-02 评审）。
@@ -283,9 +333,20 @@ const SEEN = new Set();
 let es = null;
 let retry = 1000;
 let streamFails = 0;
+// 断线续传锚点：浏览器 EventSource 自己重连会带 Last-Event-ID，但这里
+// onerror 里显式 `es.close()` 后重新 `new EventSource()`，那个头就不会再发了。
+// 自己记住最后一条的 id，用 ?after_id= 传回去，断线期间的缺口才能补齐。
+let lastEventId = 0;
 function connectStream() {
   if (es) es.close();
-  es = new EventSource("/api/events/stream");
+  es = new EventSource("/api/events/stream"
+    + (lastEventId > 0 ? `?after_id=${encodeURIComponent(lastEventId)}` : ""));
+  // 后端每 15s 推一条命名事件 `ping`（不是注释行）。不监听它，
+  // StreamState.lastEventAt 就会一直停在旧值 → 20s 后误判“SSE 断了”，
+  // 又开回高频轮询（双写）。
+  es.addEventListener("ping", () => {
+    if (window.UiKit && UiKit.StreamState) UiKit.StreamState.lastEventAt = Date.now();
+  });
   es.onopen = () => {
     $("#connState").textContent = "SSE 已连接 · 实时";
     $("#connState").className = "conn online";
@@ -310,6 +371,9 @@ function connectStream() {
     let data;
     try { data = JSON.parse(evt.data); } catch (e) { return; }
     if (window.UiKit && UiKit.StreamState) UiKit.StreamState.lastEventAt = Date.now();
+    // 记下 id 供下一次 after_id 续传（心跳事件不带 id，不改它）
+    const _eid = Number(data.id || evt.lastEventId || 0);
+    if (_eid > 0) lastEventId = Math.max(lastEventId, _eid);
     if (data.type === "stream.open") return;
     // 连接建立时服务端会回放历史事件：只入列，不弹提示，避免重连后刷屏
     const replay = data.ts ? new Date(data.ts).getTime() < BOOT_AT : true;
@@ -429,7 +493,6 @@ async function boot() {
   window.addEventListener("hashchange", route);
   try { await loadOverview(); } catch (e) { toast("后端未就绪", "err"); }
   await loadIdentity();
-  await loadQuota();
   await ensureReports(true);
   await ensureTemplates(true);
   setNavCounts();
@@ -439,43 +502,38 @@ async function boot() {
   await route();
   // ?nostream=1 用于自动化截图/离线诊断：跳过 SSE，避免长连接影响页面完成判定
   if (!new URLSearchParams(location.search).has("nostream")) connectStream();
-  // dashboard / conversation 兜底轮询：与 tasks 路由同口径 —— SSE 存活时
-  // 事件已驱动刷新（refresh 里 renderDashboard），轮询纯属双倍请求；
-  // 只有 SSE 断了才靠它兜底（2026-12-02 评审）。
+  // 兜底轮询统一入口：页面在后台、正在拖拽、以及 SSE 存活期间都不跑。
+  // 以前 dashboard/tasks 各自挂了 3s/5s/15s 三个定时器，与 SSE 推送双写：
+  // 一次派发能触发 4 个接口 × 好几轮。现在只留一个 tick，按需决定跑不跑。
+  let _lastTasksPoll = 0;
+  let _lastOverviewPoll = 0;
   setInterval(async () => {
-    if (STATE.route !== "dashboard" && STATE.route !== "conversation") return;
-    const st = window.UiKit && UiKit.StreamState;
-    const sseAlive = st && st.connected && (Date.now() - st.lastEventAt < 20000);
-    if (sseAlive) return;                 // SSE 正常：事件驱动刷新即可
-    try {
-      await loadOverview();
-      if (STATE.route === "dashboard") renderDashboard();
-    } catch (e) {}
-  }, 5000);
-  // 看板兜底轮询：只在 SSE 断线时高频兜底。SSE 存活期间放宽到 15s，
-  // 断线期间维持 3s，避免「SSE + 轮询双写」每 3s 重复打 4 个接口。
-  setInterval(async () => {
-    if (STATE.route !== "tasks") return;
-    const st = window.UiKit && UiKit.StreamState;
-    const sseAlive = st && st.connected && (Date.now() - st.lastEventAt < 20000);
-    if (sseAlive) return;                 // SSE 正常：完全交给推送
-    try {
-      await loadOverview();
-      await renderTasks({ soft: true });
-      renderHeader();
-    } catch (e) {}
+    if (document.hidden || DRAG.id) return;   // 后台/拖拽：什么都不做
+    const st = window.UiKit && window.UiKit.StreamState;
+    const sseAlive = !!(st && st.connected && (Date.now() - st.lastEventAt < 20000));
+    const now = Date.now();
+    if (STATE.route === "tasks") {
+      // SSE 正常：15s 一次低频对账（防「推送漏了但连接还在」）；
+      // SSE 断了：3s 一次快速兜底。
+      if (sseAlive ? (now - _lastTasksPoll < 15000) : (now - _lastTasksPoll < 3000)) return;
+      _lastTasksPoll = now;
+      try {
+        await loadOverview();
+        await renderTasks({ soft: true });
+        renderHeader();
+      } catch (e) {}
+      return;
+    }
+    if (STATE.route === "dashboard" || STATE.route === "conversation") {
+      if (sseAlive) return;                   // 这两个页保持「完全由推送驱动」
+      if (now - _lastOverviewPoll < 5000) return;
+      _lastOverviewPoll = now;
+      try {
+        await loadOverview();
+        if (STATE.route === "dashboard") renderDashboard();
+      } catch (e) {}
+    }
   }, 3000);
-  // SSE 存活期间的低频心跳：防止「推送漏了但连接还在」时界面长时间不更新。
-  setInterval(async () => {
-    if (STATE.route !== "tasks") return;
-    const st = window.UiKit && UiKit.StreamState;
-    if (!st || !st.connected) return;
-    try {
-      await loadOverview();
-      await renderTasks({ soft: true });
-      renderHeader();
-    } catch (e) {}
-  }, 15000);
 }
 
 window.addEventListener("DOMContentLoaded", boot);

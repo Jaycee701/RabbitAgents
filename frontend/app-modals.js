@@ -51,7 +51,7 @@ function flowHtml(task) {
       <text x="${n._x + w / 2}" y="${n._y + 16}" text-anchor="middle" font-size="11.5" font-weight="500"
         fill="${ink(n.status)}" dominant-baseline="central">${esc(String(n.title || "").slice(0, 12))}</text>
       <text x="${n._x + w / 2}" y="${n._y + 31}" text-anchor="middle" font-size="10.5"
-        fill="${ink(n.status)}" dominant-baseline="central">${esc(me.agent || n.agent || "-")} · ${esc(n.status || "-")}</text>
+        fill="${ink(n.status)}" dominant-baseline="central">${esc(n.agent || "-")} · ${esc(n.status || "-")}</text>
     </g>`;
 
   const W = 600, H = 196;
@@ -242,11 +242,15 @@ async function refreshOpenTask() {
 }
 
 async function retryTask(tid) {
-  await api(`/api/tasks/${tid}/retry`, { method: "POST", body: {} });
-  toast("已重新排队");
-  closeModal();
-  // 用户动作必须即时：紧跟 SSE 的 refresh(true) 之后调用，慢刷新会把它顶掉
-  refresh(true);
+  try {
+    await api(`/api/tasks/${tid}/retry`, { method: "POST", body: {} });
+    toast("已重新排队");
+    closeModal();
+    // 用户动作必须即时：紧跟 SSE 的 refresh(true) 之后调用，慢刷新会把它顶掉
+    refresh(true);
+  } catch (e) {
+    toast(e.message || "重试失败", "err");
+  }
 }
 
 /** 全部失败任务一键重排。
@@ -299,7 +303,8 @@ async function regenerateReport(rid) {
     const { report } = await api(`/api/reports/${rid}/regenerate`, { method: "POST", body: { template } });
     toast(`已生成 ${report.title}`);
     closeModal();
-    await renderReports();
+    if (STATE.route === "reports") await renderReports();
+    else await refresh(true);
     openReport(report.id);
   } catch (e) {
     toast(e.message, "err");
@@ -307,13 +312,17 @@ async function regenerateReport(rid) {
 }
 
 async function downloadReport(rid) {
-  const { report } = await api(`/api/reports/${rid}`);
-  const blob = new Blob([report.body], { type: "text/markdown;charset=utf-8" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `${report.title}.md`;
-  a.click();
-  URL.revokeObjectURL(a.href);
+  try {
+    const { report } = await api(`/api/reports/${rid}`);
+    const blob = new Blob([report.body], { type: "text/markdown;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${report.title}.md`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (e) {
+    toast(e.message || "下载失败", "err");
+  }
 }
 
 function showModal(html, cls = "") {
@@ -374,16 +383,23 @@ function newProjectModal() {
   // 模板市场预选 id：读一次就清，避免下次手工新建还带着模板
   const presetTemplate = window.__NP_PRESET_TEMPLATE__ || "";
   window.__NP_PRESET_TEMPLATE__ = "";
+  // 模板市场填的授权目标：一并带进来，否则「用这个模板新建」会卡在
+  // 「先填目标」——用户在上一页明明已经填过，属于输入被静默丢掉。
+  const presetTargets = String(window.__NP_PRESET_TARGETS__ || "").trim();
+  window.__NP_PRESET_TARGETS__ = "";
   showModal(`
     <div class="modal-head"><h2>新建项目</h2><button class="x-btn" ${actAttr("closeModal")}>×</button></div>
     <div class="modal-body np-form">
       <div class="field" id="np-tpl-field">
         <label>从模板预填（选填，会覆盖下方已填内容）</label>
-        <select id="np-template"><option value="">— 手工填写 —</option></select>
+        <div class="row" style="gap:8px;align-items:center">
+          <select id="np-template" style="flex:1;min-width:0"><option value="">— 手工填写 —</option></select>
+          <button class="btn small" ${actAttr("applySelectedTemplate")}>套用模板</button>
+        </div>
         <span class="hint">选模板后自动填好目标描述与交战规则，仍可逐项修改。</span>
       </div>
       <div class="field"><label>项目名称</label><input id="np-name" placeholder="例如：RabbitAgents 自检评估" /></div>
-      <div class="field"><label>目标（golang）</label><textarea id="np-goal" placeholder="对 8000 端口的控制台做一次授权的安全评估：指纹识别、安全响应头审计、暴露面端口扫描、敏感路径探测，最后给出风险报告"></textarea></div>
+      <div class="field"><label>目标（goal）</label><textarea id="np-goal" placeholder="对 8000 端口的控制台做一次授权的安全评估：指纹识别、安全响应头审计、暴露面端口扫描、敏感路径探测，最后给出风险报告"></textarea></div>
       <div class="field"><label>授权范围（每行一个，或逗号分隔）</label>
         <textarea id="np-targets" class="mono" placeholder="http://127.0.0.1:8000"></textarea>
         <span class="hint">范围外目标会被安全层拦截并要求人工审批</span>
@@ -417,14 +433,19 @@ function newProjectModal() {
       <button class="btn primary" ${actAttr("createProject")}>创建并启动</button>
     </div>`, "keep-open");
   loadProjectMcpChoices();   // 异步填 MCP 勾选项，不阻塞弹窗出现
-  loadTemplateChoices(presetTemplate);  // 异步填模板下拉，不阻塞弹窗出现
+  loadTemplateChoices(presetTemplate, presetTargets);  // 异步填模板下拉，不阻塞弹窗出现
 }
 
 // 新建项目弹窗的模板下拉：选中后用 apply 接口把模板套到当前目标上预填表单。
 // presetTid 来自模板市场，非空时自动选中并套用。
-async function loadTemplateChoices(presetTid = "") {
+async function loadTemplateChoices(presetTid = "", presetTargets = "") {
   const sel = document.getElementById("np-template");
   if (!sel) return;
+  // 模板市场带上来的目标先写进表单：套用模板要用它确定范围，
+  // 也让用户看得到「我刚刚填的目标确实被带过来了」。
+  if (presetTargets && $("#np-targets") && !$("#np-targets").value.trim()) {
+    $("#np-targets").value = presetTargets;
+  }
   try {
     const d = await api("/api/task-templates");
     const templates = d.templates || [];
@@ -437,9 +458,9 @@ async function loadTemplateChoices(presetTid = "") {
     if (presetTid && templates.some((t) => t.id === presetTid)) {
       sel.value = presetTid;
       const targets = ($("#np-targets")?.value || "").trim();
-      // 没填目标时套用会提示「先填目标」—— 模板市场只传了模板 id，
-      // 让用户在新弹窗里填完目标后重新选一次模板，不擅自建项目。
+      // 目标已就绪就直接套用：模板市场的一键流程不该再要求用户手动选一次。
       if (targets) applyTemplateToForm(presetTid, targets);
+      else toast("先在「授权范围」填目标，再点「套用模板」", "warn");
     }
   } catch (e) {
     // 模板是可选增强：加载失败就隐藏下拉，不影响手工建项目
@@ -468,9 +489,19 @@ async function applyTemplateToForm(tid, targetsOverride = "") {
 }
 
 // 模板市场点「用这个模板新建」时走这里：打开新建弹窗并预选模板。
+// 目标也要带过去：模板套用必须先有授权范围，缺少它整条一键流程都是断的。
 function openNewProjectWithTemplate(tid) {
   window.__NP_PRESET_TEMPLATE__ = tid;
+  window.__NP_PRESET_TARGETS__ = String($("#tplTargets")?.value || "").trim();
   newProjectModal();
+}
+
+// 弹窗里的「套用模板」按钮：选好模板、填（或改）完目标后想重套一次时用。
+async function applySelectedTemplate() {
+  const sel = document.getElementById("np-template");
+  const tid = sel ? sel.value : "";
+  if (!tid) { toast("先选一个模板", "warn"); return; }
+  await applyTemplateToForm(tid);
 }
 
 // 新建项目弹窗里的 MCP Server 勾选项：按 Server 勾选，不逐个工具挑。
@@ -511,11 +542,14 @@ async function fillDemo() {
     $("#np-name").value = d.name;
     $("#np-goal").value = d.goal;
     $("#np-targets").value = d.targets.join("\n");
-    // 演示项目不需要真实凭据/模板/ROE：清掉上一次可能残留的输入，避免误带进 demo。
-    for (const id of ("np-user", "np-pass", "np-login-url", "np-roe")) {
+    // 演示项目不需要真实凭据/模板/ROE/MCP：清掉上一次可能残留的输入，避免误带进 demo。
+    // 注意这里必须是**数组**：写成 ("np-user", "np-pass", ...) 是 JS 逗号表达式，
+    // 结果只等于最后一个字符串，for...of 会逐字符迭代，四个输入框一个都清不掉。
+    for (const id of ["np-user", "np-pass", "np-login-url", "np-roe"]) {
       const el = document.getElementById(id);
       if (el) el.value = "";
     }
+    for (const box of document.querySelectorAll(".np-mcp-check")) box.checked = false;
     const tpl = document.getElementById("np-template");
     if (tpl) tpl.value = "";
   } catch (e) { toast(e.message, "err"); }
@@ -686,8 +720,10 @@ async function healthAll() {
   } catch (e) { toast(`健康检查失败：${e.message}`, "err"); }
 }
 async function toggleAgent(id, status) {
-  await api(`/api/agents/${id}`, { method: "PATCH", body: { status } });
-  toast(`已切换为 ${status}`); refresh(true);
+  try {
+    await api(`/api/agents/${id}`, { method: "PATCH", body: { status } });
+    toast(`已切换为 ${status}`); refresh(true);
+  } catch (e) { toast(e.message || "切换失败", "err"); }
 }
 
 async function setMaster(id, name) {
@@ -868,9 +904,11 @@ async function saveApiConfig() {
 }
 
 async function reviewMemory(id, approve) {
-  await api(`/api/memories/${id}/review`, { method: "POST", body: { approve } });
-  toast(approve ? "已入库" : "已驳回", approve ? "ok" : "warn");
-  renderMemory();
+  try {
+    await api(`/api/memories/${id}/review`, { method: "POST", body: { approve } });
+    toast(approve ? "已入库" : "已驳回", approve ? "ok" : "warn");
+    renderMemory();
+  } catch (e) { toast(e.message || "审核失败", "err"); }
 }
 
 /* 记忆中心多选删除 ---------------------------------------------------------

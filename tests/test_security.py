@@ -50,7 +50,13 @@ class TestInScope(SecurityTestBase):
         self.assertTrue(security.in_scope("127.0.0.1:8000", ["http://127.0.0.1:8000"]))
 
     def test_host_matches_regardless_of_port(self):
-        self.assertTrue(security.in_scope("127.0.0.1:9999", ["http://127.0.0.1:8000"]))
+        # 只在条目**没写端口**时忽略端口："127.0.0.1" 表示这台主机的任意端口。
+        self.assertTrue(security.in_scope("127.0.0.1:9999", ["127.0.0.1"]))
+
+    def test_explicit_port_is_enforced(self):
+        # 写了端口就是只授权这个端口：声明 8000 不能去打 6379。
+        self.assertTrue(security.in_scope("127.0.0.1:8000", ["http://127.0.0.1:8000"]))
+        self.assertFalse(security.in_scope("127.0.0.1:9999", ["http://127.0.0.1:8000"]))
 
     def test_subdomain_of_listed_domain(self):
         self.assertTrue(security.in_scope("api.example.com", ["example.com"]))
@@ -128,6 +134,33 @@ class TestEvaluate(SecurityTestBase):
     def test_active_without_target_blocked(self):
         verdict = security.evaluate(task("port_scan", "active", target=""), project([]))
         self.assertFalse(verdict["allowed"])
+
+    def test_unassigned_multi_target_still_needs_destructive_approval(self):
+        """多目标项目 + 任务没分配目标：不能因为「平台无从逐条校验」就跳过审批闸门。"""
+        policy.save_policy({"approval": {"destructive_always": True}})
+        verdict = security.evaluate(
+            task("vuln_probe", "destructive", target=""),
+            project(["127.0.0.1", "127.0.0.2"]),
+        )
+        self.assertFalse(verdict["allowed"], verdict["reason"])
+        self.assertTrue(verdict["need_approval"])
+
+    def test_unassigned_multi_target_respects_per_item_approval_switch(self):
+        db.set_setting("security.allow_active_scan_in_scope", "false")
+        verdict = security.evaluate(
+            task("port_scan", "active", target=""),
+            project(["127.0.0.1", "127.0.0.2"]),
+        )
+        self.assertFalse(verdict["allowed"], verdict["reason"])
+        self.assertTrue(verdict["need_approval"])
+
+    def test_unassigned_multi_target_allowed_when_policy_permits(self):
+        verdict = security.evaluate(
+            task("port_scan", "active", target=""),
+            project(["127.0.0.1", "127.0.0.2"]),
+        )
+        self.assertTrue(verdict["allowed"], verdict["reason"])
+        self.assertIn("未分配具体目标", verdict["reason"])
 
 
 class TestApprovalLifecycle(SecurityTestBase):

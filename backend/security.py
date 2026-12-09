@@ -115,19 +115,58 @@ def target_of(task_payload: dict, project_targets: list[str]) -> str:
     return items[0] if items else ""
 
 
+def _split_host_port(addr: str) -> tuple[str, int | None]:
+    raw = str(addr or "").strip()
+    if not raw:
+        return "", None
+    if "://" not in raw:
+        raw = "http://" + raw
+    try:
+        parsed = urlparse(raw)
+        return (parsed.hostname or "").lower(), parsed.port
+    except ValueError:
+        return raw.lower(), None
+
+
 def in_scope(target: str, project_targets: list[str]) -> bool:
     """target 命中任一授权条目即视为在范围内。
 
-    支持：精确 host、域名后缀（example.com / .example.com / *.example.com）、带端口（127.0.0.1:8000）。
+    支持：精确 host、IP/CIDR、域名后缀（example.com / .example.com / *.example.com）、带端口（127.0.0.1:8000）。
     """
-    if not target:
+    if not target or not (project_targets or []):
         return False
-    host = target.split(":")[0].lower()
+    import ipaddress
+
+    host, t_port = _split_host_port(target)
+    if not host:
+        return False
+    t_ip = None
+    try:
+        t_ip = ipaddress.ip_address(host)
+    except ValueError:
+        pass
     for entry in project_targets or []:
-        norm = normalize_target(entry)
+        raw_entry = str(entry or "").strip()
+        if not raw_entry:
+            continue
+        if "/" in raw_entry and "://" not in raw_entry and t_ip is not None:
+            try:
+                if t_ip in ipaddress.ip_network(raw_entry, strict=False):
+                    return True
+            except ValueError:
+                pass
+        norm = normalize_target(raw_entry)
         if not norm:
             continue
-        e_host = norm.split(":")[0].lower()
+        e_host, e_port = _split_host_port(norm)
+        if not e_host:
+            continue
+        # 授权条目写了端口就是「只授权这个端口」。
+        # 以前无条件忽略端口：声明 http://127.0.0.1:8000，实际打 127.0.0.1:6379（Redis）
+        # 也算「在范围内」—— 范围校验形同虚设，只有 host 一致就够了。
+        # 不写端口（"example.com" / "127.0.0.1" / "*.a.com"）仍然表示该主机的任意端口。
+        if e_port is not None and t_port != e_port:
+            continue
         if norm.lower() == target.lower() or e_host == host:
             return True
         if e_host.startswith(".") and host.endswith(e_host):
@@ -170,10 +209,14 @@ def _unrestricted() -> bool:
         return True
 
 
-def evaluate(task: dict, project: dict, approved: bool = False) -> dict:
+def evaluate(task: dict, project: dict, approved: bool = False,
+             policy_checked: bool = False) -> dict:
     """返回 {allowed, need_approval, risk, reason, target, violations, rate_limited}
 
     approved=True 表示该任务已有生效的审批记录，跳过重复申请直接放行。
+    policy_checked=True 表示调用方**已经**跑过 policy.check（例如 MCP 网关为了
+    区分「策略拒绝」与「范围拒绝」先自己跑了一遍）—— 此时不再重复跑一遍：
+    policy.check 会消费一次限速额度，重跑等于把 MCP 调用的限额减半。
     """
     risk = classify_risk(task)
     targets = project.get("targets") or []
@@ -200,7 +243,7 @@ def evaluate(task: dict, project: dict, approved: bool = False) -> dict:
     # 反向 import 又会循环依赖）。若原样传 task，主 Agent 写的 passive
     # 会让「主动/破坏性才计数」的限速继续被绕过 —— 范围校验修好了，
     # 限速却还是空的。传升级后的副本，保证派发这一条链路两处判定一致。
-    verdict = policy.check({**task, "risk": risk}, project)
+    verdict = policy.check({**task, "risk": risk}, project) if not policy_checked else {"allowed": True}
     if not verdict["allowed"]:
         return {
             "allowed": False,
@@ -226,13 +269,8 @@ def evaluate(task: dict, project: dict, approved: bool = False) -> dict:
             "violations": [], "rate_limited": False,
         }
     needs_target = risk != "passive" or bool(payload.get("target") or payload.get("targets"))
-    if needs_target and not task_targets:
-        # 多目标项目 + 任务没分配：执行者按提示词里的「授权范围」行动，
-        # 平台无从逐条校验，但至少要求项目确实声明过范围（否则就是无授权测试）。
-        if targets:
-            return {"allowed": True, "need_approval": False, "risk": risk, "target": "",
-                    "reason": "项目已声明授权范围（本任务未分配具体目标），按范围执行并记录审计",
-                    "violations": [], "rate_limited": False}
+    unassigned = bool(needs_target and not task_targets)
+    if unassigned and not targets:
         return {"allowed": False, "need_approval": False, "risk": risk, "target": "",
                 "reason": "任务需要目标地址，但项目未声明授权范围", "violations": [], "rate_limited": False}
 
@@ -240,7 +278,7 @@ def evaluate(task: dict, project: dict, approved: bool = False) -> dict:
     # http_probe 这类被动任务同样会真的发请求；有 target 就必须在授权范围内。
     # 以前 passive 分支在范围校验之前 return allowed=True，等于让只读探测不受范围约束。
     # 多目标逐条校验：只核第一个等于没核。
-    out_of_scope = [t for t in task_targets if targets and not in_scope(t, targets)]
+    out_of_scope = [t for t in task_targets if not in_scope(t, targets)]
     if out_of_scope:
         if approved:
             return {"allowed": True, "need_approval": False, "risk": risk, "target": target,
@@ -261,7 +299,11 @@ def evaluate(task: dict, project: dict, approved: bool = False) -> dict:
                 "reason": "已存在有效审批记录，按批准执行", "violations": [], "rate_limited": False}
 
     # ---- 5. 范围 + 风险 ----
-    if in_scope(target, targets):
+    # 多目标项目 + 任务没分配具体目标（unassigned）：平台无从逐条校验越界，
+    # 但**不能**因此跳过风险闸门 —— 以前这里直接返回 allowed=True，
+    # destructive_always 与 allow_active_scan_in_scope=false 双双失效：
+    # 主 Agent 只要不写 targets，就能让破坏性动作绕过审批。
+    if unassigned or in_scope(target, targets):
         if risk == "destructive" and policy.destructive_always():
             return {"allowed": False, "need_approval": True, "risk": risk, "target": target,
                     "reason": "破坏性工具，即使在范围内也必须人工审批",
@@ -269,7 +311,8 @@ def evaluate(task: dict, project: dict, approved: bool = False) -> dict:
                     "rate_limited": False}
         if db.setting_bool("security.allow_active_scan_in_scope", True):
             return {"allowed": True, "need_approval": False, "risk": risk, "target": target,
-                    "reason": "目标在授权范围内，主动探测已放行并记录审计",
+                    "reason": ("项目已声明授权范围（本任务未分配具体目标），按范围执行并记录审计"
+                               if unassigned else "目标在授权范围内，主动探测已放行并记录审计"),
                     "violations": [], "rate_limited": False}
         return {"allowed": False, "need_approval": True, "risk": risk, "target": target,
                 "reason": "策略要求主动探测逐项审批",
@@ -354,10 +397,12 @@ def decide(approval_id: str, approve: bool, by: str = "operator") -> dict | None
     if not row:
         return None
     status = "approved" if approve else "rejected"
-    db.x(
+    changed = db.x(
         "UPDATE approvals SET status=?, decided_at=?, decided_by=? WHERE id=? AND status='pending'",
         (status, db.now(), by, approval_id),
     )
+    if changed != 1:
+        return db.q1("SELECT * FROM approvals WHERE id=?", (approval_id,))
     db.audit(by, "approval." + status, row.get("task_id") or "", {"approval_id": approval_id})
     bus.publish(
         "approval.decided",

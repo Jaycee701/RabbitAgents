@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 
-from . import config, db, quota, registry, security
+from . import config, db, quota, registry, retry_policy, security
 from .events import bus
 
 # 心跳超时用 registry 里的同一个常量 —— 两处各写一份的话，
@@ -166,6 +166,18 @@ def remove(worker_id: str) -> bool:
     agent = registry.get_agent(worker_id) or {}
     was_master = (agent.get("role") or "worker") == "master"
     with db.tx() as c:
+        # 与 registry.unregister_agent 同一口径：删之前先把「在飞」收拾干净，
+        # 否则它领走的任务永远停在 Assigned/Running（没人回报、也不再被派），
+        # current_execution_id 还指着一条永远不会结束的执行记录。
+        c.execute("UPDATE executions SET status='Interrupted', finished_at=? "
+                  "WHERE agent_id=? AND status='Running'", (db.now(), worker_id))
+        c.execute(
+            "UPDATE tasks SET status='Ready', agent_id=NULL, current_execution_id='', updated_at=? "
+            "WHERE agent_id=? AND status IN ('Assigned','Running','Retrying')",
+            (db.now(), worker_id),
+        )
+        c.execute("UPDATE tasks SET agent_id=NULL WHERE agent_id=?", (worker_id,))
+        c.execute("DELETE FROM agent_metrics WHERE agent_id=?", (worker_id,))
         c.execute("DELETE FROM agents WHERE id=? AND kind='remote'", (worker_id,))
         c.execute("DELETE FROM workers WHERE id=?", (worker_id,))
         if was_master:
@@ -229,8 +241,13 @@ def heartbeat(worker_id: str, inflight: int | None = None,
                 meta["max_concurrency"] = cap
                 profile_changed = True
                 registry.update_agent(worker_id, max_concurrency=cap)
-    if accept is not None and str(accept).strip():
-        acc = sorted({str(a).strip().lower() for a in str(accept).split(",") if a.strip()})
+    if accept is not None:
+        if isinstance(accept, list):
+            acc = sorted({str(a).strip().lower() for a in accept if str(a).strip()})
+        elif str(accept).strip():
+            acc = sorted({str(a).strip().lower() for a in str(accept).split(",") if a.strip()})
+        else:
+            acc = []
         bad = [a for a in acc if a not in ("read", "write", "exec")]
         if not bad and acc and meta.get("accept") != acc:
             meta["accept"] = acc
@@ -400,6 +417,11 @@ def claim(worker_id: str, limit: int = 30) -> dict | None:
     sweep_stale()
     heartbeat(worker_id)
 
+    # 端点已被熔断（连续失败达阈值）就不该继续领活：否则重试策略里的
+    # circuit_open 只是一行死代码，坏掉的桥会一直把任务领走再失败。
+    if retry_policy.circuit_open(str(worker.get("endpoint") or "")):
+        return None
+
     # 并发上限必须在平台侧兜住：桥只是客户端，它愿意 claim 多少次都不该由它说了算。
     # 以前这里不看 max_concurrency，一个 Worker 能把整个项目一次领空 —— 多 Agent
     # 协同退化成单 Agent 串行，project_max_parallel 也形同虚设。
@@ -413,14 +435,14 @@ def claim(worker_id: str, limit: int = 30) -> dict | None:
     # 现在以 Agent 表为准（用户可见、可改），meta 仅作为显式覆盖。
     meta = worker.get("meta") or {}
     worker_cap = 0
+    agent_row = registry.get_agent(worker_id) or {}
     try:
-        worker_cap = int(meta.get("max_concurrency") or 0)
+        worker_cap = int(agent_row.get("max_concurrency") or 0)
     except (TypeError, ValueError):
         worker_cap = 0
     if worker_cap <= 0:
-        agent_row = registry.get_agent(worker_id) or {}
         try:
-            worker_cap = int(agent_row.get("max_concurrency") or 0)
+            worker_cap = int(meta.get("max_concurrency") or 0)
         except (TypeError, ValueError):
             worker_cap = 0
     worker_cap = max(1, worker_cap)
@@ -432,6 +454,10 @@ def claim(worker_id: str, limit: int = 30) -> dict | None:
         return None
     project_cap = max(1, db.setting_int("orchestrator.project_max_parallel", 3))
     project_busy: dict[str, int] = {}
+    # 扫描窗口要明显大于返回上限：下面还要在 Python 层做 retry_after / 指派 /
+    # accept / 依赖 等过滤，只取 30 条时，前面 30 条都不可领就等于队尾任务被
+    # 永久饿死（实测多项目并行时出现过）。
+    scan = max(int(limit), 200)
 
     # 非活跃项目里的「纯问答」任务也要能被领走（2026-11-20：任务结束后继续追问）。
     # 这类任务不改项目状态、不触发收尾，所以不会被 tick 卡住；但 claim 原先只扫
@@ -442,7 +468,7 @@ def claim(worker_id: str, limit: int = 30) -> dict | None:
         "OR (p.status NOT IN ('Planning','Running','Reviewing') "
         "    AND EXISTS (SELECT 1 FROM json_each(t.meta) WHERE key='chat_only' "
         "               AND value IN ('true', 1)))) "
-        "ORDER BY t.priority DESC, t.created_at LIMIT ?", (int(limit),)
+        "ORDER BY t.priority DESC, t.created_at LIMIT ?", (int(scan),)
     )
     quota_cache: dict[str, bool] = {}
     # 两轮扫描：第一轮只挑「主 Agent 分配 / lead 偏好」的，第二轮放宽
@@ -458,6 +484,17 @@ def claim(worker_id: str, limit: int = 30) -> dict | None:
             # 归谁只看主 Agent 的 assigned_agent；下面是安全边界与客观状态。
             task_payload = db.jloads(task.get("payload"), {}) or {}
             task_meta = task.get("meta") or {}
+            if task_meta.get("retry_after"):
+                try:
+                    until = datetime.fromisoformat(str(task_meta.get("retry_after")))
+                    if datetime.now(until.tzinfo) < until:
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            # 失败过的 Worker 不再硬塞同一任务：失败重试时必须能换人。
+            # （由 engine 在拉取型任务失败后写入 meta.excluded_agents。）
+            if worker_id in [str(x) for x in (task_meta.get("excluded_agents") or [])]:
+                continue
             # 终端能力边界（accept）硬过滤，两轮都不放宽：
             # 边界是安全约束不是偏好 —— 放宽轮的「宁可做不完美的活」
             # 不能变成「让只读终端去跑扫描」。
@@ -565,11 +602,12 @@ def claim(worker_id: str, limit: int = 30) -> dict | None:
                         risk=decision["risk"], reason=decision["reason"],
                         violations=decision.get("violations"), task=task,
                     )
-                    db.x("UPDATE tasks SET status='Waiting Approval', updated_at=? WHERE id=?", (db.now(), task["id"]))
+                    db.x("UPDATE tasks SET status='Waiting Approval', updated_at=? WHERE id=? AND status='Ready'",
+                         (db.now(), task["id"]))
                     bus.publish("task.waiting_approval", f"「{task['title']}」等待审批：{decision['reason']}",
                                 project_id=project["id"], task_id=task["id"], actor="Security Center", level="warn")
                 else:
-                    db.x("UPDATE tasks SET status='Failed', error=?, updated_at=? WHERE id=?",
+                    db.x("UPDATE tasks SET status='Failed', error=?, updated_at=? WHERE id=? AND status='Ready'",
                          (decision["reason"], db.now(), task["id"]))
                     bus.publish("task.blocked", f"「{task['title']}」被安全策略拒绝：{decision['reason']}",
                                 project_id=project["id"], task_id=task["id"], actor="Security Center", level="error")
@@ -577,6 +615,48 @@ def claim(worker_id: str, limit: int = 30) -> dict | None:
 
             attempt = int(task.get("attempts") or 0) + 1
             execution_id = db.new_id("ex")
+
+            # ---- 模型复核门（与 push 路径 engine._dispatch 同一条线）----
+            # 默认关（enabled=False）时零开销；开启后拉取型 Worker 也必须过这道门，
+            # 否则「把 CLI 桥接进来」就成了绕过模型复核的后门。
+            try:
+                from . import reviewgate as _rg
+                if (_rg.enabled() and decision.get("risk") in ("active", "destructive")
+                        and not security.has_approved(project["id"], task["id"], task)):
+                    verdict = _rg.review_and_log(
+                        task, action=task.get("capability") or "execute",
+                        reason=decision.get("reason") or "",
+                        violations=decision.get("violations"), project=project,
+                    )
+                    if verdict.get("decision") == _rg.DENY:
+                        db.x("UPDATE tasks SET status='Failed', error=?, updated_at=? "
+                             "WHERE id=? AND status='Ready'",
+                             (f"复核拒绝：{verdict.get('comment') or '（无说明）'}", db.now(), task["id"]))
+                        bus.publish("task.review_denied",
+                                    f"「{task['title']}」被复核拒绝：{(verdict.get('comment') or '')[:120]}",
+                                    project_id=project["id"], task_id=task["id"],
+                                    actor="Security Reviewer", level="error")
+                        continue
+                    if verdict.get("decision") == _rg.ASK:
+                        security.request_approval(
+                            project["id"], task_id=task["id"],
+                            action=task.get("capability") or "execute",
+                            risk=decision["risk"],
+                            reason=f"复核要求人工确认：{verdict.get('comment') or ''}",
+                            violations=decision.get("violations"), task=task,
+                        )
+                        db.x("UPDATE tasks SET status='Waiting Approval', updated_at=? "
+                             "WHERE id=? AND status='Ready'", (db.now(), task["id"]))
+                        bus.publish("task.waiting_approval",
+                                    f"「{task['title']}」复核要求人工确认",
+                                    project_id=project["id"], task_id=task["id"],
+                                    actor="Security Reviewer", level="warn")
+                        continue
+            except Exception as exc:  # noqa: BLE001 - 复核本身坏了不该拦住院派发
+                bus.publish("task.review_error",
+                            f"「{task['title']}」复核失败，按放行继续：{type(exc).__name__}",
+                            project_id=project["id"], task_id=task["id"],
+                            actor="Security Reviewer", level="warn")
             # 任务租约：领走即计时（task_timeout + 宽限），执行期间心跳续约。
             # Worker 领活后失联（桥崩溃/断网）不再让任务傻等平台超时，
             # Supervisor 按租约到期回收；反过来只要租约有效，CLI 跑再久
@@ -586,6 +666,20 @@ def claim(worker_id: str, limit: int = 30) -> dict | None:
             # 原子抢占 + 执行记录：只有仍处于 Ready 的那一方能抢到。
             # 和 engine._dispatch 用同一套条件更新语义，避免两边各抢一次。
             with db.tx() as c:
+                # 容量复核必须和抢占在同一个事务里：上面看到的计数是事务外的
+                # 快照，两个并发 /claim 会同时通过检查、一起超额领走任务。
+                now_cap = c.execute(
+                    "SELECT COUNT(*) AS n FROM tasks WHERE agent_id=? "
+                    "AND status IN ('Assigned','Running')", (worker_id,),
+                ).fetchone()["n"]
+                if int(now_cap or 0) >= worker_cap:
+                    continue
+                now_busy = c.execute(
+                    "SELECT COUNT(*) AS n FROM tasks WHERE project_id=? "
+                    "AND status IN ('Assigned','Running')", (project["id"],),
+                ).fetchone()["n"]
+                if int(now_busy or 0) >= project_cap:
+                    continue
                 cur = c.execute(
                     "UPDATE tasks SET status='Assigned', agent_id=?, attempts=?, error='', "
                     "current_execution_id=?, updated_at=? WHERE id=? AND status='Ready'",

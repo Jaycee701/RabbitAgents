@@ -95,6 +95,7 @@
     </div>`;
   }
 
+  let _msgsSig = "";
   function renderMessages(data) {
     const box = $("#mchatMsgs");
     if (!box) return;
@@ -113,6 +114,12 @@
       return;
     }
     const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+    // 内容签名：轮询每 1–2.5s 一跳，内容没变还整块重写 innerHTML 会把
+    // 正在选中的文字、图片加载、滚动伪类全部重置（体感就是“一直在闪”）。
+    const sig = msgs.map((m) => [m.id || m.at || "", m.status || "",
+      (m.text || "").length, (m.reply || "").length, m.error ? 1 : 0].join(":")).join("|");
+    if (sig === _msgsSig) return;
+    _msgsSig = sig;
     box.innerHTML = msgs.map((m) => {
       const user = `<div class="mchat-row mine">
           <div class="mchat-bubble">${nl(m.text)}</div>
@@ -187,13 +194,17 @@
 
   async function refresh() {
     if (!S.projectId || !$("#mchatRoot")) return;
+    const reqSeq = ++S.seq;
+    const pid = S.projectId;
     try {
-      const data = await api(`/api/projects/${encodeURIComponent(S.projectId)}/steer?limit=50`);
+      const data = await api(`/api/projects/${encodeURIComponent(pid)}/steer?limit=50`);
+      if (reqSeq !== S.seq || pid !== S.projectId || !$("#mchatRoot")) return;
       S.data = data;
       renderMessages(data);
       renderSessions(data);
       renderMeta(data);
     } catch (e) {
+      if (reqSeq !== S.seq) return;
       const box = $("#mchatMsgs");
       if (box) box.innerHTML = `<div class="mchat-empty">读取会话失败：${esc(e.message)}</div>`;
     }
@@ -222,9 +233,10 @@
     }
     let preferred = "";
     try { preferred = (typeof STATE !== "undefined" && STATE.projectId) || ""; } catch (e) { /* 解耦 */ }
-    if (!S.projects.some((p) => p.id === S.projectId)) {
-      S.projectId = S.projects.some((p) => p.id === preferred)
-        ? preferred : S.projects[0].id;
+    if (preferred && S.projects.some((p) => p.id === preferred)) {
+      S.projectId = preferred;
+    } else if (!S.projects.some((p) => p.id === S.projectId)) {
+      S.projectId = S.projects[0].id;
     }
     sel.innerHTML = S.projects.map((p) => {
       const done = !ACTIVE.includes(p.status);
@@ -259,6 +271,7 @@
     const sel = $("#mchatProject"), input = $("#mchatInput"), sendBtn = $("#mchatSend");
     if (sel) sel.addEventListener("change", () => {
       S.projectId = sel.value; S.error = "";
+      _msgsSig = "";
       refresh().then(schedule);
     });
     if (sendBtn) sendBtn.addEventListener("click", send);
@@ -290,6 +303,8 @@
         S.timer = null;
         return;
       }
+      // 切到别的浏览器页签时不必继续轮询：回来时 render()/refresh() 会补上。
+      if (document.hidden) { schedule(); return; }
       await refresh();
       schedule();
     }, hasPending() ? 1000 : 2500);
@@ -298,6 +313,7 @@
   async function render() {
     const view = $("#view");
     if (!view) return;
+    _msgsSig = "";   // 整个 DOM 要重建：签名缓存必须失效，否则会跳过首次渲染
     view.innerHTML = skeleton();
     await loadProjects();
     const sel = $("#mchatProject");

@@ -71,17 +71,35 @@ async function optimisticRemove(el, action, onFail) {
 
 /* ---------------- 4. 长文本展开 / 折叠 ---------------- */
 // 超过阈值高度的块先折叠，点「展开」切换。用 data 属性 + 事件委托，兼容 CSP。
-function expandableHtml(text, { limit = 260, label = "展开全文", inline = false } = {}) {
-  const s = String(text ?? "");
+function expandableHtml(text, { limit = 260, label = "展开全文", inline = false, alreadyEscaped = false } = {}) {
+  const raw = String(text ?? "");
+  const escFn = (v) => String(v)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
   // inline=true：全用 span/button，可安全塞进 <span class="m"> 等行内容器。
   // 默认 div 版用于块级容器。两种模式结构一致，展开按钮的委托只认 data-expand/data-msg-tail。
   const tag = inline ? "span" : "div";
-  if (s.length <= limit) return `<${tag} class="msg-body">${s}</${tag}>`;
-  const head = s.slice(0, limit);
-  const tail = s.slice(limit);
+  const safeLabel = escFn(label);
+  if (alreadyEscaped) {
+    // 兼容已转义调用方：避免在 HTML 实体（&amp; / &quot; 等）中间切断
+    if (raw.length <= limit) return `<${tag} class="msg-body">${raw}</${tag}>`;
+    let cut = limit;
+    const amp = raw.lastIndexOf("&", cut);
+    if (amp >= 0 && raw.indexOf(";", amp) >= cut) cut = amp;
+    const head = raw.slice(0, cut);
+    const tail = raw.slice(cut);
+    return `<${tag} class="msg-expand" data-expand>
+      <${tag} class="msg-body">${head}<span class="msg-tail" hidden>${tail}</span>
+        <button class="msg-more" type="button" data-act="toggleExpand" data-label="${safeLabel}">${safeLabel} ▼</button>
+      </${tag}>
+    </${tag}>`;
+  }
+  if (raw.length <= limit) return `<${tag} class="msg-body">${escFn(raw)}</${tag}>`;
+  const head = escFn(raw.slice(0, limit));
+  const tail = escFn(raw.slice(limit));
   return `<${tag} class="msg-expand" data-expand>
     <${tag} class="msg-body">${head}<span class="msg-tail" hidden>${tail}</span>
-      <button class="msg-more" type="button" data-act="toggleExpand" data-label="${label}">${label} ▼</button>
+      <button class="msg-more" type="button" data-act="toggleExpand" data-label="${safeLabel}">${safeLabel} ▼</button>
     </${tag}>
   </${tag}>`;
 }

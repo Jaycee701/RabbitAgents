@@ -22,6 +22,61 @@ function toggleAnalysisCard() {
   if (chev) chev.textContent = STATE.ANALYSIS_OPEN ? "▾" : "▸";
 }
 
+/* ---- 手动加任务 ----
+   有些活不值得让主 Agent 重新规划一遍（补测一个参数、重跑一条失败命令）。
+   后端 POST /api/projects/{id}/tasks 一直没入口，只能靠 curl。 */
+function addTaskModal(pid) {
+  const p = (STATE.projects || []).find((x) => x.id === pid) || STATE.project || {};
+  const targets = p.targets || [];
+  showModal(`
+    <div class="modal-head"><h2>手动加一条任务</h2>
+      <button class="x-btn" ${actAttr("closeModal")}>×</button></div>
+    <div class="modal-body">
+      <div class="field"><label>标题（必填）</label>
+        <input id="mt-title" placeholder="例如：重测 /login 的 SQL 注入" /></div>
+      <div class="form-row">
+        <div class="field"><label>能力</label>
+          <input id="mt-cap" value="agent_task" placeholder="agent_task" />
+          <span class="hint">agent_task = 交给外部 Agent 执行；也可填具体能力名</span></div>
+        <div class="field"><label>目标（可选）</label>
+          <input id="mt-target" value="${esc(targets[0] || "")}" placeholder="http://127.0.0.1:8000" />
+          <span class="hint">留空则不绑定目标，由执行者按 ROE 判断</span></div>
+      </div>
+      <div class="field"><label>做法说明（可选）</label>
+        <textarea id="mt-desc" rows="4" placeholder="想让它具体做什么、看什么结果"></textarea></div>
+      <p class="cat-hint">手动任务仍走完整的安全判定与派发链路（范围 / 风险 / 审批 / 限速），
+        不会因为是手加的就绕过。写完会立即进入 Ready，由空闲 Agent 领取。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" ${actAttr("closeModal")}>取消</button>
+      <button class="btn primary" ${actAttr("submitManualTask", [pid || ""])}>加入并派发</button>
+    </div>`);
+  const t = $("#mt-title");
+  if (t) t.focus();
+}
+
+async function submitManualTask(pid) {
+  const projectId = pid || (STATE.project && STATE.project.id) || "";
+  if (!projectId) { toast("先选一个项目", "warn"); return; }
+  const title = ($("#mt-title")?.value || "").trim();
+  if (!title) { toast("标题必填", "warn"); return; }
+  const target = ($("#mt-target")?.value || "").trim();
+  const body = {
+    title,
+    capability: ($("#mt-cap")?.value || "").trim() || "agent_task",
+    description: ($("#mt-desc")?.value || "").trim(),
+    payload: target ? { target } : {},
+  };
+  try {
+    await api(`/api/projects/${encodeURIComponent(projectId)}/tasks`, { method: "POST", body });
+    closeModal();
+    toast("任务已加入，等待空闲 Agent 领取", "ok");
+    refresh(true);
+  } catch (e) {
+    toast(`加任务失败：${e.message || e}`, "err");
+  }
+}
+
 async function renderTasks(opts = {}) {
   const gen = ++renderGen;
   const view = $("#view");
@@ -53,8 +108,8 @@ async function renderTasks(opts = {}) {
   // 节流 secondary 加载（5s 内不重复），核心 dag/任务状态照常刷新。
   const nowMs = Date.now();
   const softStorm = opts.soft && lastBoardSoftAt && (nowMs - lastBoardSoftAt < 5000);
-  lastBoardSoftAt = nowMs;
   if (!softStorm) {
+    lastBoardSoftAt = nowMs;
     // 主 Agent 的整体分析与分工研判来自事件流，取最新一条 plan.analysis。
     // 旧项目没有这类事件时 loadPlanAnalysis 会给出「无记录」状态，卡片展开显示提示。
     await loadPlanAnalysis(p.id);
@@ -199,7 +254,9 @@ async function renderTasks(opts = {}) {
     <div class="board" id="board">
       <svg class="wires${STATE.boardPaused ? " paused" : ""}" id="wires"></svg>
       <div class="col" id="colExec">
-        <div class="col-head"><span>执行者</span><span class="n">${nodes.length}</span><span class="spacer"></span></div>
+        <div class="col-head"><span>执行者</span><span class="n">${nodes.length}</span><span class="spacer"></span>
+          <button class="btn small ghost" ${actAttr("addTaskModal", [p.id])}
+            title="不走主 Agent 规划，直接往这个项目里插一条任务（排障 / 补测用）">+ 手动加任务</button></div>
         ${execHtml}
       </div>
       <div class="col" id="colMerge">
@@ -275,8 +332,9 @@ async function renderTasks(opts = {}) {
       </div>
     </div>`;
 
-  const structuralChange = boardSig(nodes, groupKeys, !!failBanner(p, nodes)) !== STATE.lastBoardSig;
-  STATE.lastBoardSig = boardSig(nodes, groupKeys, !!failBanner(p, nodes));
+  const sigNow = boardSig(nodes, groupKeys, !!failBanner(p, nodes), awaitingConfirm);
+  const structuralChange = sigNow !== STATE.lastBoardSig;
+  STATE.lastBoardSig = sigNow;
 
   if (opts.soft && view.firstElementChild && !structuralChange) {
     // 就地合并：元素身份保留 → ::after 旋转光环、左缘蓝条等动画不会被重置

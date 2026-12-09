@@ -7,7 +7,7 @@
     python tools/discover_agents.py --dry-run  # 只探测，不写文件
 
 分发给别人后的第一步：装好自己要用的 CLI（dsh / claude / pi / codex /
-gemini / workbuddy），跑一次这个脚本，再双击「一键开启.bat」。
+gemini / workbuddy），跑一次这个脚本，再双击「start-launcher.bat」。
 不装、不下载、不执行任何被发现的 CLI —— 只找可执行文件在哪。
 """
 from __future__ import annotations
@@ -52,7 +52,7 @@ def main() -> int:
         print("  [--dry-run] 未写文件。去掉 --dry-run 才会重建 bridges.json。")
     else:
         print(f"  已写入 {result['path']}")
-        print("  下一步：双击「一键开启.bat」启动平台与桥；"
+        print("  下一步：双击「start-launcher.bat」启动平台与桥；"
               "面板显示的在线数按 Worker 心跳判定，不再是进程数。")
     return 0 if result["detected"] else 1
 

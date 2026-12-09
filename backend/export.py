@@ -11,6 +11,7 @@ Typora/VSCode 导出 PDF，交付链不断。真要原生 PDF 再说，不在这
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from . import attackgraph, db
@@ -99,18 +100,33 @@ def build_markdown(project_id: str) -> tuple[str, dict]:
                 lines.append("")
                 lines.append(str(f["detail"]).strip())
             ev = f.get("evidence_detail") or f.get("evidence")
+            ev_items: list[dict] = []
             if isinstance(ev, dict):
-                req, resp = ev.get("request"), ev.get("response")
+                if ev.get("request") or ev.get("response"):
+                    ev_items.append(ev)
+                raw_ev = ev.get("raw")
+                if isinstance(raw_ev, list):
+                    ev_items.extend(x for x in raw_ev if isinstance(x, dict))
+                elif isinstance(raw_ev, dict):
+                    ev_items.append(raw_ev)
+            elif isinstance(ev, list):
+                ev_items.extend(x for x in ev if isinstance(x, dict))
+            for idx_ev, ev_item in enumerate(ev_items[:3]):
+                req, resp = ev_item.get("request"), ev_item.get("response")
                 if req or resp:
-                    lines.append("")
-                    lines.append("**证据**（原始报文）")
-                    lines.append("")
-                    lines.append("```text")
+                    blocks = []
                     if req:
-                        lines.append(f"--- request ---\n{_clip(req)}")
+                        blocks.append(f"--- request ---\n{_clip(req)}")
                     if resp:
-                        lines.append(f"--- response ---\n{_clip(resp)}")
-                    lines.append("```")
+                        blocks.append(f"--- response ---\n{_clip(resp)}")
+                    body_txt = "\n".join(blocks)
+                    fence = "`" * max(3, max((len(m.group(0)) for m in re.finditer(r"`+", body_txt)), default=0) + 1)
+                    lines.append("")
+                    lines.append("**证据**（原始报文）" if idx_ev == 0 else f"**证据 #{idx_ev + 1}**")
+                    lines.append("")
+                    lines.append(f"{fence}text")
+                    lines.append(body_txt)
+                    lines.append(fence)
             lines.append("")
 
     # §2 复核裁决

@@ -45,8 +45,13 @@ class CatalogTestBase(unittest.TestCase):
                      if not k.startswith("RABBIT_CLI_")}
         self.patch_env = mock.patch.dict(os.environ, env_patch, clear=True)
         self.patch_env.start()
+        # 扫描现在也读项目 .env 里的 RABBIT_CLI_*（双击启动器时 .env 不在 os.environ 里），
+        # 本机 .env 配过 claude/codex 路径，不隔离会污染「只认 mock PATH」的前提。
+        self.patch_dotenv = mock.patch.object(catalog, "_env_cli_value", return_value="")
+        self.patch_dotenv.start()
 
     def tearDown(self):
+        self.patch_dotenv.stop()
         self.patch_env.stop()
         self.patch_npm.stop()
         self.patch_extra.stop()
@@ -349,7 +354,8 @@ class TestInstallCommands(CatalogTestBase):
 
     def test_every_item_has_official_and_install_list(self):
         items = catalog.catalog()
-        self.assertEqual(len(items), 12)
+        # 12 项内置协议 + OpenCode/OpenClaw/Hermes/Grok/MiniMax/Antigravity/qwen/aider
+        self.assertEqual(len(items), 14)
         for item in items:
             self.assertTrue(item["official"], item["id"])
             self.assertIsInstance(item.get("install"), list, item["id"])
@@ -387,6 +393,8 @@ class TestInstallCommands(CatalogTestBase):
         self.assertIn("npm install -g @minimax-ai/code", cmds("minimax-code"))
         self.assertIn("irm https://antigravity.google/cli/install.ps1 | iex",
                       cmds("antigravity"))
+        self.assertIn("npm install -g @qwen-code/qwen-code@latest", cmds("qwen-code"))
+        self.assertIn("python -m pip install aider-install", cmds("aider"))
 
     def test_gui_card_removed_and_antigravity_stays_honest(self):
         by_id = {x["id"]: x for x in catalog.catalog()}

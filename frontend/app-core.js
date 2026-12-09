@@ -401,7 +401,8 @@ function buildActions() {
     setMemoryKind, memoryModal, decideApproval, archiveReport, saveDefaultTemplate,
     switchSettings, saveSettings: saveSettingsDebounced, quickDemo,
     searchTraces, viewTrace, traceStep, traceCompareToggle, traceCompareLoad, traceCompareStep,
-    exportProject, openNewProjectWithTemplate, editTemplate, saveTaskTemplate, deleteTaskTemplate,
+    exportProject, openNewProjectWithTemplate, applySelectedTemplate,
+    editTemplate, saveTaskTemplate, deleteTaskTemplate,
     refreshBridgeHealth, refreshConversation,
     savePolicyQuick, renderSettings, savePolicyJson, saveQuota,
     refreshMcp, removeMcp, removeWorker, addMcp, toggleMcpCard,
@@ -426,7 +427,11 @@ function buildActions() {
     toggleAnalysisCard, confirmPlan, togglePlanConfirm,
     newTemplateModal, saveTemplate, deleteTemplate, toggleQuotaDetail,
     // 资产与发现浏览器
-    openAssets, assetTab, assetKind, assetToggle, findingToggle, findingVerdict,
+    openAssets, assetTab, assetKind, assetToggle, findingToggle, findingVerdict, verifyBackfill,
+    // Wave 4 新增：零限制开关 / 自定义 CLI / 手动任务 / MCP 启停与试调 / 裁决详情
+    toggleAgentFreedom, customCliModal, probeCustomCli, submitCustomCli,
+    addTaskModal, submitManualTask, toggleMcpEnabled, mcpTestCallModal, runMcpTestCall,
+    openVerdictModal,
     // 顶栏深浅色切换
     toggleTheme,
   };
@@ -536,7 +541,7 @@ function inline(text) {
     // 注意 text 已经被上面的 esc() 处理过，label/url 都是转义后的安全串。
     .replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_m, label, url) => {
       const u = String(url).trim();
-      if (!/^(https?:\/\/|\/|#)/i.test(u)) return `${label} (${u})`;
+      if (!/^(https?:\/\/|\/(?!\/)|#)/i.test(u)) return `${label} (${u})`;
       return `<a href="${u}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     });
 }
@@ -684,23 +689,9 @@ function renderChipRow() {
   if (mode) mode.innerHTML = `<span>${master.planner_ready ? `主 Agent 拆解 · ${esc(master.planner_name)}` : "未设主 Agent · 无法规划"}</span>`;
 }
 
-function renderQuota() {
-  const q = STATE.quota;
-  const ring = $("#quotaRing"), pct = $("#quotaPct"), text = $("#quotaText");
-  if (!ring || !pct || !text) return;
-  if (!q) { text.textContent = "读取中…"; return; }
-  const used = (q.prompt_tokens || 0) + (q.completion_tokens || 0);
-  const budget = q.budget_per_project || 0;
-  const ratio = budget > 0 ? Math.min(100, Math.round((used / budget) * 100)) : 0;
-  ring.style.setProperty("--p", ratio);
-  pct.textContent = budget > 0 ? `${ratio}%` : `${q.calls || 0}`;
-  $("#quotaBox").title = budget > 0
-    ? `项目 Token 预算 ${budget.toLocaleString()}，已用 ${used.toLocaleString()}`
-    : "未设置项目 Token 预算（系统设置 → 配额）";
-  text.textContent = budget > 0
-    ? `${used.toLocaleString()} / ${budget.toLocaleString()} tok`
-    : `未设预算 · ${q.calls || 0} 次调用`;
-}
+// 配额环 #quotaRing 已从 index.html 移除（配额改在「设置 → 配额」面板展示）。
+// 以前这里还在每轮 renderShell 里找三个不存在的节点，纯属白跑，
+// 还让人以为页眉有个配额指示器。留着 loadQuota 给设置页复用。
 
 // 协作助手 = Agent 池的真实投影（2026-11-12 起位于底部交接栏）。
 // 这里不再塞写死的占位头像：底栏显示的就是平台里真实存在的 Agent，
@@ -839,7 +830,7 @@ function renderSessions() {
   if (!list.length) {
     // 空状态引导：明确告诉用户下一步做什么，而不是留一块空白。
     box.innerHTML = (window.UiKit ? UiKit.emptyStateHtml({
-      icon: "+", title: "还没有会话", hint: "点击右上角「新建项目」开始第一次评估", action: "新建项目", act: "quickDemo",
+      icon: "+", title: "还没有会话", hint: "点击右上角「新建项目」开始第一次评估", action: "新建项目", act: "newProjectModal",
     }) : `<div class="col-empty">还没有会话</div>`);
     return;
   }
@@ -977,6 +968,8 @@ function setNavCounts() {
     dashboard: c.projects,
     tasks: c.tasks,
     agents: c.agents_total,
+    assets: (STATE.ASSETVIEW && STATE.ASSETVIEW.data && STATE.ASSETVIEW.data.assets)
+      ? STATE.ASSETVIEW.data.assets.length : null,
     memory: c.pending_memories,
     security: c.pending_approvals,
     reports: (STATE.reports || []).length || null,
@@ -993,7 +986,6 @@ function setNavCounts() {
 
 function renderShell() {
   renderChipRow();
-  renderQuota();
   renderAssist();
   renderSessions();
   renderHandoff();
@@ -1022,11 +1014,12 @@ async function loadOverview() {
 }
 
 async function loadQuota() {
+  // 只能给设置页的配额面板用（页眉的配额环已不存在）。
   try {
     const data = await api("/api/quota");
     STATE.quota = data.quota || null;
-    renderQuota();
-  } catch (e) { /* 配额只是装饰，取不到不影响主流程 */ }
+    return STATE.quota;
+  } catch (e) { return null; }   // 配额只是展示，取不到不影响主流程
 }
 
 async function loadAll() {
@@ -1183,7 +1176,7 @@ function feedHtml(events = []) {
     // 长消息（模型常把整段回包塞进 message）折叠，点「展开全文」再显示，
     // 避免一条消息把整个事件流撑到几屏。短消息原样走，不做多余包裹。
     const body = msg.length > 260 && window.UiKit
-      ? UiKit.expandableHtml(esc(msg), { inline: true })
+      ? UiKit.expandableHtml(msg, { inline: true })
       : esc(msg);
     return `
     <div class="feed-item lvl-${esc(e.level)}${isRun ? " lvl-run" : ""}">

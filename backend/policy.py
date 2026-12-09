@@ -218,8 +218,11 @@ def check(task: dict, project: dict, now: datetime | None = None) -> dict:
     from .security import targets_of as _targets_of  # 延迟导入，避免循环依赖
     all_targets = _targets_of(payload, project.get("targets") or []) or [target]
     allow_cidr = policy["targets"].get("allow_cidr") or []
+    target_ports: set[int] = set()
     for one_target in all_targets:
-        one_host, _ = _host_port(one_target)
+        one_host, one_port = _host_port(one_target)
+        if one_port is not None:
+            target_ports.add(one_port)
         ip = _ip_of(one_host)
         hit = _in_cidrs(ip, policy["targets"].get("deny_cidr") or [])
         if hit:
@@ -234,16 +237,22 @@ def check(task: dict, project: dict, now: datetime | None = None) -> dict:
         if suffix:
             violations.append({"rule": "targets.deny_suffix", "detail": suffix})
 
-    deny_ports = [int(p) for p in (policy["targets"].get("deny_ports") or []) if str(p).isdigit()]
-    scan_ports = payload.get("ports") or []
-    if isinstance(scan_ports, str):
-        scan_ports = [int(p.strip()) for p in scan_ports.split(",") if p.strip().isdigit()]
+    deny_ports = {int(p) for p in (policy["targets"].get("deny_ports") or []) if str(p).isdigit()}
+    raw_scan_ports = payload.get("ports")
+    if isinstance(raw_scan_ports, int):
+        scan_ports = [raw_scan_ports]
+    elif isinstance(raw_scan_ports, str):
+        scan_ports = [int(p.strip()) for p in raw_scan_ports.split(",") if p.strip().isdigit()]
+    elif isinstance(raw_scan_ports, (list, tuple, set)):
+        scan_ports = [int(p) for p in raw_scan_ports if str(p).isdigit()]
+    else:
+        scan_ports = []
     # 端口扫描是「发现」动作，不是「攻击」动作：连一下 22/3389 看开不开，
     # 是每一次常规暴露面测绘的必需步骤。把它判成违规，等于逼用户为每个目标
     # 手工批一次，最后大家只会去关掉 deny_ports —— 那才是真的失控。
     # 直连管理端口（target 自身就落在 deny_ports 上）仍然按下面的规则要审批。
     if cap_lower not in ("port_scan",):
-        touched = {port} | set(int(p) for p in scan_ports if str(p).isdigit())
+        touched = target_ports | set(scan_ports)
         blocked_ports = sorted({p for p in touched if p in deny_ports})
         if blocked_ports:
             violations.append({"rule": "targets.deny_ports", "detail": f"端口 {blocked_ports} 属于禁用端口"})
@@ -253,27 +262,23 @@ def check(task: dict, project: dict, now: datetime | None = None) -> dict:
     if not ok_window:
         violations.append({"rule": "window", "detail": window_reason})
 
-    # 4) 速率（只对主动/破坏性动作计数）
-    rate_limited = False
-    if risk in ("active", "destructive"):
-        limit = int((policy.get("rate") or {}).get("active_per_minute") or 0)
-        if not limiter.consume(project.get("id") or "", limit):
-            rate_limited = True
-            violations.append({"rule": "rate", "detail": f"超过每分钟 {limit} 次主动动作上限"})
-
-    if rate_limited:
-        return {
-            "allowed": False, "need_approval": False, "risk": risk, "rate_limited": True,
-            "reason": "触发速率限制，稍后重试", "violations": violations,
-        }
-
-    # 5) 有违规但可走审批
-    if violations and any(v["rule"] != "rate" for v in violations):
+    # 4) 有违规但可走审批（先于速率限制消费配额，避免被拒请求白白消耗速率预算）
+    if violations:
         return {
             "allowed": False, "need_approval": True, "risk": risk, "rate_limited": False,
             "reason": "策略违规：" + "；".join(v["detail"] for v in violations),
             "violations": violations,
         }
+
+    # 5) 速率（只对主动/破坏性动作计数）
+    if risk in ("active", "destructive"):
+        limit = int((policy.get("rate") or {}).get("active_per_minute") or 0)
+        if not limiter.consume(project.get("id") or "", limit):
+            return {
+                "allowed": False, "need_approval": False, "risk": risk, "rate_limited": True,
+                "reason": "触发速率限制，稍后重试",
+                "violations": [{"rule": "rate", "detail": f"超过每分钟 {limit} 次主动动作上限"}],
+            }
 
     return {"allowed": True, "need_approval": False, "risk": risk, "rate_limited": False,
             "reason": "策略校验通过", "violations": []}

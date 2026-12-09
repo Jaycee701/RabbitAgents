@@ -174,46 +174,59 @@ def search(
     exclude_task_id: str = "",
     agent_id: str = "",
     limit: int = _MAX_HITS,
+    max_scan: int = _MAX_SCAN,
 ) -> list[dict]:
     """在同项目内检索其他任务的执行过程。
 
     返回 [{task_id, task_title, capability, agent_id, agent_name, status,
            started_at, snippet, matched}]，按时间倒序（最近的先）。
+
+    ``agent_id`` 以前只是摆在签名里、SQL 里根本没用 —— 调用方以为能按 Agent
+    过滤，实际拿到的是所有人的记录。现在真过滤。``max_scan`` 让上下文场景
+    不必扫满 400 条。
     """
     toks = _tokens(query)
     if not project_id or not toks:
         return []
 
     sql = ("SELECT e.id, e.task_id, e.agent_id, e.status, e.started_at, e.output, e.steps, "
-           "t.title AS task_title, t.capability AS capability "
-           "FROM executions e JOIN tasks t ON t.id = e.task_id "
+           "t.title AS task_title, t.capability AS capability, a.name AS agent_name "
+           "FROM executions e "
+           "JOIN tasks t ON t.id = e.task_id "
+           "LEFT JOIN agents a ON a.id = e.agent_id "
            "WHERE e.project_id=? AND e.status IN ('Succeeded','Failed','Interrupted')")
     params: list[Any] = [project_id]
     if exclude_task_id:
         sql += " AND e.task_id != ?"
         params.append(exclude_task_id)
+    if agent_id:
+        sql += " AND e.agent_id = ?"
+        params.append(agent_id)
     sql += " ORDER BY e.started_at DESC LIMIT ?"
-    params.append(_MAX_SCAN)
+    params.append(max(1, int(max_scan or _MAX_SCAN)))
 
     hits: list[dict] = []
     for row in db.q(sql, tuple(params)):
-        primary, secondary = _step_texts(row)
-        if not primary and not secondary:
-            continue
-        # 先搜 Agent 的语义内容；全无命中才回退到工具原始输出
-        matched, snippet = _match(primary, toks)
+        # 快路径：最终产出命中就不用解析 steps JSON（那是每条几百 KB 的大字段）。
+        output = str(row.get("output") or "")
+        matched, snippet = _match([output], toks) if output else (False, "")
         if not matched:
-            matched, snippet = _match(secondary, toks)
+            primary, secondary = _step_texts(row)
+            if not primary and not secondary:
+                continue
+            # 先搜 Agent 的语义内容；全无命中才回退到工具原始输出
+            matched, snippet = _match(primary, toks)
+            if not matched:
+                matched, snippet = _match(secondary, toks)
         if not matched:
             continue
-        agent = db.q1("SELECT name FROM agents WHERE id=?", (row["agent_id"],)) or {}
         hits.append({
             "execution_id": row["id"],
             "task_id": row["task_id"],
             "task_title": row["task_title"],
             "capability": row["capability"],
             "agent_id": row["agent_id"],
-            "agent_name": agent.get("name") or row["agent_id"],
+            "agent_name": row.get("agent_name") or row["agent_id"],
             "status": row["status"],
             "started_at": row["started_at"],
             "snippet": snippet,
@@ -231,21 +244,21 @@ def list_traces(project_id: str, limit: int = 50) -> list[dict]:
     """
     rows = db.q(
         "SELECT e.id, e.task_id, e.agent_id, e.status, e.started_at, e.latency_ms, "
-        "t.title AS task_title, t.capability AS capability "
+        "t.title AS task_title, t.capability AS capability, a.name AS agent_name "
         "FROM executions e JOIN tasks t ON t.id = e.task_id "
+        "LEFT JOIN agents a ON a.id = e.agent_id "
         "WHERE e.project_id=? ORDER BY e.started_at DESC LIMIT ?",
         (project_id, max(1, int(limit or 50))),
     )
     out: list[dict] = []
     for row in rows:
-        agent = db.q1("SELECT name FROM agents WHERE id=?", (row["agent_id"],)) or {}
         out.append({
             "execution_id": row["id"],
             "task_id": row["task_id"],
             "task_title": row["task_title"],
             "capability": row["capability"],
             "agent_id": row["agent_id"],
-            "agent_name": agent.get("name") or row["agent_id"],
+            "agent_name": row.get("agent_name") or row["agent_id"],
             "status": row["status"],
             "started_at": row["started_at"],
             "latency_ms": row["latency_ms"],
@@ -261,13 +274,13 @@ def get_trace(execution_id: str, max_steps: int = 30) -> dict | None:
     row = db.q1(
         "SELECT e.id, e.task_id, e.agent_id, e.status, e.started_at, e.finished_at, "
         "e.latency_ms, e.output, e.error, e.steps, "
-        "t.title AS task_title, t.capability AS capability "
-        "FROM executions e JOIN tasks t ON t.id = e.task_id WHERE e.id=?",
+        "t.title AS task_title, t.capability AS capability, a.name AS agent_name "
+        "FROM executions e JOIN tasks t ON t.id = e.task_id "
+        "LEFT JOIN agents a ON a.id = e.agent_id WHERE e.id=?",
         (execution_id,),
     )
     if not row:
         return None
-    agent = db.q1("SELECT name FROM agents WHERE id=?", (row["agent_id"],)) or {}
     steps = db.jloads(row.get("steps"), None)
     # jloads(None, None) 返回 {}（见 db.jloads 的默认逻辑），不是 []。
     # 契约上 steps 必须是数组：前端 JSON.stringify({}) 会显示一个空对象 {}，
@@ -281,7 +294,7 @@ def get_trace(execution_id: str, max_steps: int = 30) -> dict | None:
         "task_title": row["task_title"],
         "capability": row["capability"],
         "agent_id": row["agent_id"],
-        "agent_name": agent.get("name") or row["agent_id"],
+        "agent_name": row.get("agent_name") or row["agent_id"],
         "status": row["status"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
@@ -298,7 +311,7 @@ def for_context(project_id: str, task_id: str, query: str, limit: int = 5) -> li
     只回传「谁在哪条任务上发现了什么」，不带完整过程 ——
     上下文要紧凑，完整过程按需再取。
     """
-    hits = search(project_id, query, exclude_task_id=task_id, limit=limit)
+    hits = search(project_id, query, exclude_task_id=task_id, limit=limit, max_scan=50)
     return [
         {
             "task_title": h["task_title"],

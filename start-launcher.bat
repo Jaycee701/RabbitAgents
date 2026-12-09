@@ -41,8 +41,11 @@ pause
 exit /b 1
 
 :RUN_PYTHON
-where pythonw >nul 2>nul
-if errorlevel 1 ( start "" python "tools\launcher_gui.py" ) else ( start "" pythonw "tools\launcher_gui.py" )
+REM Derive pythonw from the SAME python that just passed the PyQt5 check.
+REM Bare "pythonw" can belong to another interpreter without PyQt5 and would
+REM exit silently -- the exact pitfall already noted in :RUN_PY below.
+for /f "delims=" %%I in ('python -c "import sys,os;print(os.path.join(os.path.dirname(sys.executable),'pythonw.exe'))"') do set "PYW=%%I"
+if exist "%PYW%" ( start "" "%PYW%" "tools\launcher_gui.py" ) else ( start "" python "tools\launcher_gui.py" )
 exit /b 0
 
 :RUN_PY

@@ -39,6 +39,36 @@ def _guess_deliverable(capability: str = "") -> str:
     return DEFAULT_DELIVERABLE_TEXT
 
 
+# 能力研判的落库体积上限（字节）。超过就只留「名字 + 一句结论」：
+# 研判是主 Agent 写给人看的长文，最多可能把 32 个 Agent 逐个写一遍，
+# 而它会被逐任务写进 payload 并随每次 prompt 再发一次 —— N 份副本。
+ASSESSMENT_PAYLOAD_LIMIT = 4096
+
+
+def _compact_assessment(items):
+    """能力研判入库前的体积封顶（短的可读原文不动）。"""
+    if not isinstance(items, list):
+        return items
+    try:
+        if len(db.jdumps(items).encode("utf-8")) <= ASSESSMENT_PAYLOAD_LIMIT:
+            return items
+    except (TypeError, ValueError):
+        pass
+    out = []
+    for entry in items[:16]:
+        if not isinstance(entry, dict):
+            continue
+        compact = {
+            "name": str(entry.get("name") or ""),
+            "assessment": str(entry.get("assessment") or "")[:240],
+        }
+        sources = entry.get("sources")
+        if isinstance(sources, list) and sources:
+            compact["sources"] = [str(s)[:200] for s in sources[:2]]
+        out.append(compact)
+    return out
+
+
 def _relation_of(step: dict, dep_key: str) -> str:
     """推断一条依赖边的语义。
 
@@ -60,8 +90,29 @@ def _relation_of(step: dict, dep_key: str) -> str:
     return "depends_on"
 
 
-def apply_plan(project: dict, plan: dict, reason: str = "initial") -> dict:
-    """把计划写入任务表；返回 {task_ids, key_to_id, version, order}。"""
+def apply_plan(project: dict, plan: dict, reason: str = "initial",
+               pause_for_confirm: bool = False) -> dict:
+    """把计划写入任务表；返回 {task_ids, key_to_id, version, order}。
+
+    整个落库过程放在**一个事务**里：任务行、依赖边、peers/lane、plan_versions
+    必须同时可见。以前是三段自动提交，并发 claim 可能在依赖边写入前就抢走
+    一个新 Ready 任务（顺序错乱），或看到「没有 peers」的半成品计划。
+
+    ``pause_for_confirm=True`` 时，把项目置为 ``Paused``（方案待确认）也放在
+    同一个事务里 —— 否则「任务已 Ready、项目还没暂停」的那一小段足够让
+    拉取型 Worker 抢跑。
+    """
+    with db.tx():
+        result = _apply_plan_locked(project, plan, reason)
+        if pause_for_confirm:
+            steps = len(plan.get("steps") or [])
+            db.x("UPDATE projects SET status='Paused', paused_reason=?, updated_at=? WHERE id=?",
+                 (f"方案待确认：已拆出 {steps} 个任务，确认后开始执行", db.now(), project["id"]))
+        return result
+
+
+def _apply_plan_locked(project: dict, plan: dict, reason: str = "initial") -> dict:
+    """apply_plan 的实际实现（调用方负责事务边界）。"""
     project_id = project["id"]
     targets = project.get("targets") or []
     key_to_id: dict[str, str] = {}
@@ -155,10 +206,12 @@ def apply_plan(project: dict, plan: dict, reason: str = "initial") -> dict:
         payload.pop("kind", None)
         # 主 Agent 的整体分析与能力研判随每个任务送达，执行者能看懂
         # 「为什么有这一步、为什么是我」，也让整份分工在任务上下文里可追溯。
+        # 体积封顶：analysis 是自由长文，研判可能把 32 个 Agent 全写一遍，
+        # 原样逐任务落库 = 库里存 N 份 8KB/32KB 副本，每份都随 prompt 再发一次。
         if analysis:
-            payload["plan_analysis"] = analysis
+            payload["plan_analysis"] = analysis[:2000]
         if agent_assessment:
-            payload["agent_assessment"] = agent_assessment
+            payload["agent_assessment"] = _compact_assessment(agent_assessment)
         if step.get("match_reason"):
             payload["match_reason"] = str(step["match_reason"])
         # 回写到 step：后面的「补同伴」一遍要读它。不回写的话，
@@ -477,11 +530,18 @@ def revive_dependents(project_id: str, task_id: str) -> int:
         return 0
     revived = 0
     for tid in seen:
-        changed = db.x(
-            "UPDATE tasks SET status='Blocked', error='', blocked_reason='等待上游重新执行', "
-            "updated_at=? WHERE id=? AND status='Failed'",
-            (db.now(), tid),
-        )
+        changed = 0
+        row = db.q1("SELECT meta FROM tasks WHERE id=? AND status='Failed'", (tid,))
+        if row:
+            rmeta = db.jloads(row.get("meta"), {}) or {}
+            for k in ("no_agent", "no_agent_since", "retry_after", "replan_requested"):
+                rmeta.pop(k, None)
+            changed = db.x(
+                "UPDATE tasks SET status='Blocked', error='', attempts=0, agent_id=NULL, "
+                "current_execution_id='', blocked_reason='等待上游重新执行', meta=?, "
+                "updated_at=? WHERE id=? AND status='Failed'",
+                (db.jdumps(rmeta), db.now(), tid),
+            )
         if changed == 1:
             revived += 1
     if revived:
@@ -518,7 +578,6 @@ def refresh_blocked(project_id: str) -> int:
             if parent and parent["status"] != "Completed":
                 ok = False
                 pending.append(parent["title"] or dep)
-                break
         if not ok:
             # 写明「在等谁」——。
             # 任务卡在 Blocked 而看不出原因时，用户只能猜；

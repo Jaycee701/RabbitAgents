@@ -125,6 +125,8 @@ class TestPlanPromptOptimizations(unittest.TestCase):
         # 自由模式（PLAN_SPEC_FREEDOM）。显式设定并在 tearDown 恢复，
         # 否则全量跑时依赖执行顺序，单跑却总是绿的。
         from backend import db
+        # 单跑本模块时没人建表：这个类以前靠「别的类先 init_db」才能读设置。
+        db.init_db()
         self._old_freedom = db.get_setting("agent.freedom", "true")
         db.set_setting("agent.freedom", "true")
         agents = _agents()
@@ -516,7 +518,10 @@ class TestMcpReachesAgent(unittest.TestCase):
         self.assertIn("def _run_mcp_job", src)
         self.assertIn('cap.startswith("mcp:")', src.replace("_cap", "cap"),
                       "桥要识别 mcp: 前缀")
-        seg = src.split("def _run_and_report", 1)[-1][:600]
+        seg = src.split("def _run_and_report", 1)[-1]
+        # 只取到下一个顶层 def：函数体会随功能增厚（例如 MCP 分支持心跳），
+        # 固定 600 字符窗口会随无害的重构变成假失败。
+        seg = seg.split("\ndef loop(", 1)[0][:4000]
         self.assertIn("_run_mcp_job", seg, "mcp 任务要分流到代调")
         self.assertIn("run_job(", seg, "非 mcp 任务仍走 CLI")
         # 代调走能力名接口，而不是需要 server id 的 /api/mcp/<id>/call

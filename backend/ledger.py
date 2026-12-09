@@ -90,12 +90,27 @@ def record(project_id: str, task_id: str, items: list[dict],
                 merged = {"raw": merged}
             if isinstance(evidence, dict):
                 merged.update(evidence)
+            elif isinstance(evidence, list) and evidence:
+                raw_list = list(merged.get("raw") or []) if isinstance(merged.get("raw"), list) else []
+                for ev_item in evidence:
+                    if ev_item not in raw_list:
+                        raw_list.append(ev_item)
+                merged["raw"] = raw_list
             # 累积所有发现过它的任务：项目级去重后 task_id 列只留最早那个，
             # 别的来源只能靠这里保住，否则「谁还发现过」就断了。
             src = set(merged.get("source_task_ids") or [])
             if task_id:
                 src.add(task_id)
             merged["source_task_ids"] = sorted(src)
+            # 参与过的 Agent 另记一份：验证者/复现者也要留痕，但绝不能覆盖
+            # ``findings.agent_id``（那是「谁最早发现的」，交叉验证红线要用它）。
+            agents = set(str(a) for a in (merged.get("agent_ids") or []) if str(a or ""))
+            if old.get("agent_id"):
+                agents.add(str(old["agent_id"]))
+            if agent_id:
+                agents.add(str(agent_id))
+            if agents:
+                merged["agent_ids"] = sorted(agents)
             # 严重度取更高、置信度只升不降、状态不回退
             severity = f.get("severity") or old["severity"]
             if findings_mod.RANK.get(severity, 9) > findings_mod.RANK.get(old["severity"], 9):
@@ -109,7 +124,10 @@ def record(project_id: str, task_id: str, items: list[dict],
                 (severity, confidence, str(f.get("detail") or old["detail"])[:8000],
                  target or old["target"], endpoint or old["endpoint"],
                  db.jdumps(merged), execution_id or old["execution_id"],
-                 agent_id or old["agent_id"], now, old["id"]),
+                 # 发现者只认最早那位：后续任务（尤其是复核任务）再报同一条时
+                 # 不能把 agent_id 改掉 —— 否则 verify.mark_verdict 会误判
+                 # 「验证者 = 发现者」而拒绝裁决，自动复核闭环永远走不完。
+                 old["agent_id"] or agent_id, now, old["id"]),
             )
             written += 1
             continue
@@ -130,10 +148,10 @@ def record(project_id: str, task_id: str, items: list[dict],
 
 
 def collect(project_id: str, include_closed: bool = False) -> list[dict]:
-    """读台账。默认只返未关闭的（open/verified），误报与已修复不进报告。"""
+    """读台账。默认返回未关闭的（open/verifying/verified），误报与已修复不进报告。"""
     rows = db.q(
         "SELECT * FROM findings WHERE project_id=?" + ("" if include_closed else
-         " AND status IN ('open','verified')") + " ORDER BY created_at",
+         " AND status IN ('open','verifying','verified')") + " ORDER BY created_at",
         (project_id,),
     )
     out: list[dict] = []

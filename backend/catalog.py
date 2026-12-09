@@ -137,6 +137,7 @@ _CATALOG: list[dict] = [
      "install_hint": "装完运行 opencode，再点「重新扫描」。",
      "install_note": "旧版 v1 包名叫 opencode-ai；官网当前主推 @opencode/cli。Windows 包管理器（choco/scoop）v2 不支持。",
      "strengths": "开源终端编码 Agent",
+     "extra_dirs": ["~/.opencode/bin"],
      "can_generic": True, "generic_bin": "opencode"},
     {"id": "openclaw", "name": "OpenClaw", "provider": None, "cli": "openclaw",
      "icon": "gpt", "desc": "终端 Agent",
@@ -173,10 +174,12 @@ _CATALOG: list[dict] = [
           "cmd": "curl -fsSL https://x.ai/cli/install.sh | bash"},
      ],
      "install_hint": "需要 SuperGrok / X Premium Plus 订阅；装完运行 grok-build。",
-     "install_note": "官方命令名是 grok-build（部分安装同时给 grok 别名）。目录按 grok 探测，扫不到时请在通用通道里填实际命令。",
+     "install_note": "官方命令名是 grok-build（部分安装同时给 grok 别名）。扫描会同时探测 grok 与 grok-build。",
      "strengths": "xAI 终端 Agent",
+     "cli_aliases": ["grok-build"],
+     "extra_dirs": ["~/.grok/bin"],
      "can_generic": True, "generic_bin": "grok"},
-    {"id": "minimax-code", "name": "MiniMax Code", "provider": None, "cli": "minimax",
+    {"id": "minimax-code", "name": "MiniMax Code", "provider": None, "cli": "mcode",
      "icon": "gpt", "desc": "MiniMax 编码 Agent",
      "official": "https://agent.minimax.io/docs/cli/quick-start",
      "install": [
@@ -185,9 +188,10 @@ _CATALOG: list[dict] = [
          {"label": "npm · 需 Node 22.19+", "cmd": "npm install -g @minimax-ai/code"},
      ],
      "install_hint": "装完运行 mcode login；无头入口是 mcode exec。",
-     "install_note": "官方 CLI 命令名是 mcode，目录按 minimax 探测；扫不到时请在通用通道里填 mcode exec。",
+     "install_note": "官方 CLI 命令名是 mcode（扫描同时兼容旧别名 minimax）；通用通道参数填 exec。",
      "strengths": "MiniMax 编码 Agent",
-     "can_generic": True, "generic_bin": "minimax"},
+     "cli_aliases": ["minimax"],
+     "can_generic": True, "generic_bin": "mcode"},
     {"id": "antigravity", "name": "Antigravity", "provider": None, "cli": "agy",
      "icon": "antigravity", "desc": "Google Antigravity CLI（无头编码 Agent）",
      "official": "https://antigravity.google/docs/cli/headless",
@@ -203,6 +207,25 @@ _CATALOG: list[dict] = [
                      " 通用通道填 bin=agy、args=-p、prompt_via=argv 即可。",
      "strengths": "Google Antigravity CLI：长上下文编码与终端任务",
      "can_generic": True, "generic_bin": "agy"},
+    {"id": "qwen-code", "name": "Qwen Code", "provider": None, "cli": "qwen",
+     "icon": "gpt", "desc": "通义千问终端编码 Agent（Gemini CLI 衍生）",
+     "official": "https://github.com/QwenLM/qwen-code",
+     "install": [{"label": "npm · 需 Node 20+", "cmd": "npm install -g @qwen-code/qwen-code@latest"}],
+     "install_hint": "装完运行 qwen 登录；无头模式用 qwen -p \"...\"。",
+     "install_note": "通用通道填 bin=qwen、args=-p、prompt_via=argv 即可。",
+     "strengths": "通义千问终端编码 Agent，中文语境与长上下文",
+     "can_generic": True, "generic_bin": "qwen"},
+    {"id": "aider", "name": "Aider", "provider": None, "cli": "aider",
+     "icon": "gpt", "desc": "开源终端结对编程 Agent，支持多家模型",
+     "official": "https://aider.chat/docs/install.html",
+     "install": [
+         {"label": "pip · 官方安装器", "cmd": "python -m pip install aider-install"},
+         {"label": "安装器第二步", "cmd": "aider-install"},
+     ],
+     "install_hint": "装完配置模型 API key；无头模式用 aider --message \"...\" --yes-always。",
+     "install_note": "aider-install 会把 aider 装进独立环境（常见在 ~/.local/bin）。",
+     "strengths": "开源终端结对编程 Agent，多模型、Git 感知",
+     "can_generic": True, "generic_bin": "aider"},
 ]
 
 TERMINAL_PREFIX = "catalog-"
@@ -327,7 +350,133 @@ def _extra_paths(entry_id: str) -> list[Path]:
         if roaming:
             paths.append(Path(roaming) / "antigravity" / "bin" / "agy.cmd")
         paths.append(home / ".local" / "bin" / "agy")
+    # 通用包管理器 / 独立安装器目录：刚装完还没刷新 PATH（资源管理器未重启）时，
+    # which() 找不到，但文件已经在这些目录里了。只做 is_file，不执行。
+    entry = next((e for e in _CATALOG if e.get("id") == entry_id), None)
+    if entry:
+        names = _cli_names(entry)
+        dirs = _package_manager_dirs()
+        for raw in entry.get("extra_dirs") or []:
+            dirs.insert(0, Path(os.path.expanduser(str(raw))))
+        for d in dirs:
+            for name in names:
+                for suffix in _EXE_SUFFIXES:
+                    paths.append(d / f"{name}{suffix}")
     return paths
+
+
+_EXE_SUFFIXES = (".exe", ".cmd", ".bat", "") if os.name == "nt" else ("",)
+
+
+def _cli_names(entry: dict) -> list[str]:
+    """目录项的全部命令名：主命令 + 官方别名（如 grok / grok-build、mcode / minimax）。"""
+    names: list[str] = []
+    for n in [entry.get("cli"), entry.get("generic_bin"), *(entry.get("cli_aliases") or [])]:
+        n = str(n or "").strip()
+        if n and n not in names:
+            names.append(n)
+    return names
+
+
+def _package_manager_dirs() -> list[Path]:
+    """WinGet / Scoop / pnpm / Bun / Volta / pipx(~/.local/bin) 的全局 bin 目录。
+
+    这些目录都不一定在 PATH 上（尤其刚装完、资源管理器还没重启时），所以扫描
+    不能只靠 shutil.which —— 否则网页端和启动器会一起显示「未安装」。
+    """
+    home = Path.home()
+    local = (os.environ.get("LOCALAPPDATA") or "").strip()
+    dirs: list[Path] = []
+    if local:
+        dirs.append(Path(local) / "Microsoft" / "WinGet" / "Links")
+        dirs.append(Path(local) / "pnpm")
+        dirs.append(Path(local) / "Volta" / "bin")
+    scoop = (os.environ.get("SCOOP") or "").strip()
+    dirs.append((Path(scoop) if scoop else home / "scoop") / "shims")
+    pnpm_home = (os.environ.get("PNPM_HOME") or "").strip()
+    if pnpm_home:
+        dirs.append(Path(pnpm_home))
+    # Bun / Volta 支持自定义安装根目录；只看默认 ~/.bun、~/.volta 会漏掉改过目录的机器。
+    bun = (os.environ.get("BUN_INSTALL") or "").strip()
+    dirs.append((Path(bun) if bun else home / ".bun") / "bin")
+    volta = (os.environ.get("VOLTA_HOME") or "").strip()
+    dirs.append((Path(volta) if volta else home / ".volta") / "bin")
+    dirs.append(home / ".cargo" / "bin")
+    dirs.append(home / ".local" / "bin")
+    seen: set[str] = set()
+    out: list[Path] = []
+    for d in dirs:
+        key = str(d).lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
+# shim 里的入口相对路径：npm 写 %~dp0、pnpm 写 %basedir%、少数生成器写 %dp0%。
+# 带引号的形式允许空格（装在 "C:\Program Files\..." 下的 shim 就是这样）；
+# 不带引号的形式按 cmd 的分隔符截断。两种都要认，否则会漏判空壳。
+_SHIM_QUOTED_REF_RE = re.compile(
+    r'"%(?:~dp0|dp0%|dp0|basedir%)([^"\r\n]+)"', re.IGNORECASE)
+_SHIM_REF_RE = re.compile(
+    r"%(?:~dp0|dp0%|dp0|basedir%)([^\"'\r\n\t ;|&<>]*)", re.IGNORECASE)
+
+
+def cli_usable(path: Path | str) -> bool:
+    """候选文件是否真能执行：存在，且 .cmd/.bat 包装指向的入口也还在。
+
+    npm 卸载不干净时会留下空壳 `xxx.cmd`，里面引用的 node_modules/.../cli.js
+    已经被删掉 —— 只看 is_file 会把它当成「已安装」，直到派单才报错。
+    解析不出引用（自写脚本 / 直接转发）时按可用处理，宁可放过不误杀。
+    """
+    p = Path(path)
+    try:
+        if not p.is_file():
+            return False
+    except OSError:
+        return False
+    if p.suffix.lower() not in (".cmd", ".bat"):
+        return True
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")[:8192]
+    except OSError:
+        return True
+    rels: list[str] = []
+    for match in _SHIM_QUOTED_REF_RE.finditer(text):
+        rels.append(match.group(1))
+    for match in _SHIM_REF_RE.finditer(text):
+        rels.append(match.group(1))
+    targets: list[Path] = []
+    for raw in rels:
+        rel = raw.strip().strip('"').lstrip("\\/")
+        low = rel.lower()
+        if not low.endswith((".js", ".cjs", ".mjs", ".exe")):
+            continue
+        if os.path.basename(low.replace("\\", "/")) == "node.exe":
+            continue  # npm shim 先找同目录 node.exe，找不到再用 PATH 上的 node
+        cand = p.parent / rel.replace("\\", "/")
+        if cand not in targets:
+            targets.append(cand)
+    if not targets:
+        return True
+    return any(t.is_file() for t in targets)
+
+
+def _env_cli_value(provider: str) -> str:
+    """RABBIT_CLI_<PROVIDER>：进程环境优先，其次项目 .env（控制台「本地路径」写在这里）。
+
+    直接双击启动器时 .env 并没有被加载进 os.environ，只看环境变量就会漏掉
+    用户手工配好的路径。
+    """
+    key = f"RABBIT_CLI_{provider.upper()}"
+    val = (os.environ.get(key) or "").strip()
+    if val:
+        return val
+    try:
+        from . import api_config
+        return str(api_config.read_env().get(key) or "").strip()
+    except Exception:  # noqa: BLE001 - .env 读不到不影响其它候选
+        return ""
 
 
 def _npm_bin_dir() -> Path | None:
@@ -344,18 +493,19 @@ def cli_candidates(entry: dict) -> list[Path]:
     各写一套、某一边扫不到就显示「未安装」。
     """
     provider = str(entry.get("provider") or "").strip().lower()
-    cli = str(entry.get("cli") or "").strip()
     out: list[Path] = []
     if provider:
-        configured = (os.environ.get(f"RABBIT_CLI_{provider.upper()}") or "").strip()
+        configured = _env_cli_value(provider)
         if configured:
             out.append(Path(configured))
-    if cli:
+    names = _cli_names(entry)
+    for cli in names:
         found = shutil.which(cli)
         if found:
             out.append(Path(found))
-        npm_dir = _npm_bin_dir()
-        if npm_dir is not None:
+    npm_dir = _npm_bin_dir()
+    if npm_dir is not None:
+        for cli in names:
             for suffix in (".cmd", ".exe", ""):
                 out.append(npm_dir / f"{cli}{suffix}")
     out.extend(_extra_paths(str(entry.get("id") or "")))
@@ -371,11 +521,8 @@ def cli_candidates(entry: dict) -> list[Path]:
 
 def _find_cli(entry: dict) -> str:
     for cand in cli_candidates(entry):
-        try:
-            if cand.is_file():
-                return str(cand)
-        except OSError:
-            continue
+        if cli_usable(cand):
+            return str(cand)
     return ""
 
 
@@ -392,12 +539,27 @@ def _load() -> dict:
     return data
 
 
+import threading
+import tempfile
+
+_CFG_LOCK = threading.RLock()
+
+
 def _save(data: dict) -> None:
     """原子替换：同目录临时文件 + os.replace，避免写一半把配置弄坏。"""
-    BRIDGES_PATH.parent.mkdir(parents=True, exist_ok=True)
-    tmp = BRIDGES_PATH.with_name(BRIDGES_PATH.name + ".catalog-tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, BRIDGES_PATH)
+    with _CFG_LOCK:
+        BRIDGES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=BRIDGES_PATH.name + ".", suffix=".tmp", dir=str(BRIDGES_PATH.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            os.replace(tmp_name, BRIDGES_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
 
 
 def snapshot_config() -> str | None:
@@ -520,6 +682,35 @@ def list_all() -> dict:
         }
         item["installed"] = bool(item["path"])
         out.append(item)
+    # 目录外手工接入的通用 CLI（custom-*）：它们只在 generic_providers.json 里，
+    # 不出现在 _CATALOG 中。不补这一段，网页端就只能看见、无法编辑/删除。
+    known = {str(e.get("id") or "") for e in _CATALOG}
+    for gid, cfgp in generic_by_id.items():
+        if gid in known:
+            continue
+        mine = [t for t in terminals if t.get("generic_id") == gid or t.get("id") == TERMINAL_PREFIX + gid]
+        path = str(cfgp.get("bin_resolved") or cfgp.get("bin") or "")
+        installed = bool(path and cli_usable(path))
+        out.append({
+            "id": gid,
+            "name": str(cfgp.get("name") or gid),
+            "desc": "目录外 CLI（通用通道）",
+            "official": "",
+            "provider": "",
+            "supported": False,
+            "can_generic": True,
+            "generic_added": True,
+            "generic_config": cfgp,
+            "custom": True,
+            "reason": "",
+            "path": path,
+            "installed": installed,
+            "added": bool(mine),
+            "terminals": [str(t.get("id") or "") for t in mine],
+            "linked_terminal": next(
+                (t for t in terminals if t.get("id") == TERMINAL_PREFIX + gid), None),
+            "same_provider_terminals": [],
+        })
     return {
         "catalog": out,
         "supported_count": sum(1 for x in out if x["supported"]),
@@ -527,7 +718,7 @@ def list_all() -> dict:
         "generic_count": len(generic_ids),
         "generic_error": generic_error,
         "bridges_path": str(BRIDGES_PATH),
-        "restart_hint": "python tools/start_bridges.py --headless  （或双击 一键开启.bat）",
+        "restart_hint": "python tools/start_bridges.py --headless  （或在 RabbitAgents启动器 里点「启动桥服务」）",
     }
 
 
@@ -677,6 +868,78 @@ def add_generic(entry_id: str, payload: dict) -> dict:
     }
 
 
+CUSTOM_PREFIX = "custom-"
+
+
+def add_custom_generic(bin_path: str, payload: dict | None = None, name: str = "") -> dict:
+    """接入一个**目录外**的 CLI（启动器「手动填写可执行文件」探测成功后走这里）。
+
+    与 add_generic 的区别只是没有目录条目：id 由可执行文件名生成（custom-<名>），
+    同样先写 generic_providers.json、再写 bridges.json，桥按 provider=generic 拉起。
+    """
+    payload = dict(payload or {})
+    bin_path = str(bin_path or payload.get("bin") or "").strip()
+    if not bin_path:
+        raise ValueError("缺少可执行文件（bin）")
+    stem = Path(bin_path.replace("\\", "/")).name
+    stem = re.sub(r"\.(exe|cmd|bat|ps1)$", "", stem, flags=re.IGNORECASE) or stem
+    gid = CUSTOM_PREFIX + _slug(stem)
+    display = str(name or payload.get("name") or stem).strip()[:60] or stem
+    args = payload.get("args")
+    if isinstance(args, str):
+        args = _split_args(args)
+    # 重复探测同一个 CLI（比如先写错参数、改完再写一次）不能把上次填的 cwd / env /
+    # notes 洗掉 —— 与 add_generic 的「改参数」保持同一套语义。
+    try:
+        saved = _generic().load(gid)
+    except ValueError:
+        saved = {}
+
+    def carry(key: str, default):
+        if key in payload and payload[key] not in (None, ""):
+            return payload[key]
+        old = saved.get(key)
+        return default if old in (None, "") else old
+
+    try:
+        clean = _generic().save(gid, {
+            "name": display,
+            "bin": bin_path,
+            "args": args if args is not None else (saved.get("args") or []),
+            "prompt_via": payload.get("prompt_via") or saved.get("prompt_via") or "argv",
+            "output": payload.get("output") or saved.get("output") or "text",
+            "text_path": payload.get("text_path") if "text_path" in payload else (saved.get("text_path") or ""),
+            "cwd": carry("cwd", ""),
+            "env": carry("env", {}),
+            "notes": carry("notes", "启动器手动探测接入（目录外 CLI）"),
+        })
+    except ValueError as exc:
+        raise ValueError(f"通用通道配置不合法：{exc}") from exc
+    resolved = _generic().resolve_bin(clean)
+    cfg_bridges = _load()
+    terminals = [t for t in (cfg_bridges.get("terminals") or []) if isinstance(t, dict)]
+    tid = TERMINAL_PREFIX + gid
+    old_term = next((t for t in terminals if t.get("id") == tid), {}) or {}
+    term = {
+        "id": tid,
+        "provider": "generic",
+        "generic_id": gid,
+        "name": display,
+        "concurrency": max(1, int(payload.get("concurrency") or old_term.get("concurrency") or 2)),
+        "accept": str(payload.get("accept") or old_term.get("accept") or "read,write,exec"),
+        "strengths": str(payload.get("strengths") or old_term.get("strengths") or "目录外终端 Agent（通用通道）"),
+    }
+    created = not old_term
+    cfg_bridges["terminals"] = ([term if t.get("id") == tid else t for t in terminals]
+                                if not created else terminals + [term])
+    _save(cfg_bridges)
+    return {
+        "terminal": term, "config": clean, "resolved": resolved,
+        "installed": bool(resolved), "created": created,
+        "command": f"python tools/start_bridges.py --only {tid} --headless",
+    }
+
+
 def _slug(text: str) -> str:
     s = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "-", str(text or "").strip()).strip("-")
     return (s or "agent").lower()[:40]
@@ -768,9 +1031,12 @@ def remove_terminal_by_worker(name: str, endpoint: str = "") -> dict:
 
 
 def remove(entry_id: str) -> dict:
+    entry_id = str(entry_id or "").strip()
     entry = next((x for x in _CATALOG if x["id"] == entry_id), None)
-    if not entry:
+    if not entry and not entry_id.startswith(CUSTOM_PREFIX):
         raise ValueError(f"目录里没有这个 Agent：{entry_id}")
+    # 目录外接入（custom-xxx）没有目录条目，但它在 bridges.json 与
+    # generic_providers.json 里都是实体 —— 只认目录就会「接得进、删不掉」。
     cfg = _load()
     terminals = [t for t in (cfg.get("terminals") or []) if isinstance(t, dict)]
     tid = TERMINAL_PREFIX + entry_id
@@ -843,6 +1109,9 @@ def restart_bridges(force: bool = False) -> dict:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {"started": False, "stopped": False,
                 "hint": f"停桥失败（{type(exc).__name__}），未启动新桥，原状态保留"}
+    if had_supervisor and not stopped:
+        return {"started": False, "stopped": False,
+                "hint": f"停桥退出码 {stop.returncode}，未启动新桥以避免双看护进程冲突"}
 
     log = ROOT / "data" / "logs" / "bridge-restart.log"
     try:

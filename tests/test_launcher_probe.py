@@ -2,7 +2,7 @@
 
 守住的东西：
 - 目录下拉必须只列「没内置协议 + 能走通用通道」的条目；
-- 手动填 bin（无目录条目）时不允许写入 —— 没有 id 就写不了 bridges.json；
+- 手动填 bin（无目录条目）探测成功后走 custom-<名> 接入，不能卡在「无法写入」；
 - 探测结果要如实显示置信度与警告，低置信度仍可写但要让人看见；
 - 探测失败时写入按钮必须禁用，不能把一个空配置写进去。
 
@@ -89,18 +89,34 @@ class TestProbeDialog(unittest.TestCase):
         self.assertTrue(dlg.btn_apply.isEnabled())
         dlg.close()
 
-    def test_apply_without_catalog_entry_is_blocked(self):
-        """手动填的 bin 没有目录条目 → 必须有明确提示，不能静默写坏配置。"""
+    def test_apply_without_catalog_entry_onboards_custom_cli(self):
+        """手动填的目录外 CLI 探测成功后应能接入（走 add_custom_generic），不再是死胡同。"""
+        from unittest import mock
+        from backend import catalog
         dlg = launcher_gui._ProbeDialog(probe_fn=_fake_ok)
         dlg.combo.setCurrentIndex(0)  # 「手动填写」
-        dlg.edit_bin.setText("whatever")
+        dlg.edit_bin.setText("qwen")
         dlg._start_probe()
+        fake_ret = {"terminal": {"id": "catalog-custom-qwen", "name": "qwen"}}
+        with mock.patch.object(catalog, "add_custom_generic", return_value=fake_ret) as m, \
+                mock.patch.object(launcher_gui.QMessageBox, "information"):
+            dlg._apply()
+        m.assert_called_once()
+        self.assertEqual(m.call_args[0][0], "qwen")
+        self.assertEqual(m.call_args[0][1]["args"], ["run"])
+        self.assertTrue(getattr(dlg, "_applied", False))
+        dlg.close()
+
+    def test_apply_without_bin_is_blocked(self):
+        dlg = launcher_gui._ProbeDialog(probe_fn=_fake_ok)
+        dlg.combo.setCurrentIndex(0)
+        dlg.edit_bin.setText("")
         called = []
         from unittest import mock
         with mock.patch.object(launcher_gui.QMessageBox, "warning",
                                side_effect=lambda *a, **k: called.append(a)):
             dlg._apply()
-        self.assertTrue(called, "应弹出「需要目录条目」提示")
+        self.assertTrue(called)
         self.assertFalse(getattr(dlg, "_applied", False))
         dlg.close()
 
@@ -112,7 +128,7 @@ class TestProbeDialog(unittest.TestCase):
         dlg.combo.setCurrentIndex(1)   # 第一个真实条目
         eid = dlg.combo.currentData()
         entry = next(e for e in entries if e["id"] == eid)
-        want = str(entry.get("generic_bin") or entry.get("cli") or "")
+        want = str(entry.get("path") or entry.get("generic_bin") or entry.get("cli") or "")
         self.assertEqual(dlg.edit_bin.text(), want)
         dlg.close()
 
@@ -155,18 +171,19 @@ class TestScanFindsGenericCli(unittest.TestCase):
     """
 
     def test_installed_generic_cli_is_listed(self):
-        from shutil import which
         from backend import catalog
 
         w = launcher_gui.LauncherWindow()
         try:
             w._refresh_scan()
+            terms = w._load_terminals()
+            configured = {str(t.get("catalog_id") or t.get("generic_id") or "")
+                          for t in terms.values()}
             expect = []
             for e in catalog.list_all().get("catalog") or []:
                 if e.get("supported") or not e.get("can_generic"):
                     continue
-                gbin = str(e.get("generic_bin") or e.get("cli") or "")
-                if gbin and which(gbin):
+                if e.get("path") and e["id"] not in configured:
                     expect.append(f"generic:{e['id']}")
             if not expect:
                 self.skipTest("本机没有安装任何 can_generic 的 CLI")
@@ -192,6 +209,36 @@ class TestScanFindsGenericCli(unittest.TestCase):
             w.close()
         after = (root / "bridges.json").read_text(encoding="utf-8")
         self.assertEqual(before, after, "扫描改了 bridges.json")
+
+    def test_scan_uses_catalog_path_for_non_path_cli(self):
+        """装在非 PATH 目录（WinGet/Scoop/pnpm/~/.local/bin）的 CLI 也要列出来。
+
+        实测踩到的坑：CLI 扫描口径分裂 —— 网页端 catalog.list_all() 能扫到
+        %LOCALAPPDATA%\\agy\\bin 这类位置，启动器却自己只调 shutil.which()，
+        于是刚装完还没重启资源管理器时，网页显示「已安装」、启动器扫不到。
+        """
+        import tempfile
+        from pathlib import Path
+        from unittest import mock
+        from backend import catalog
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            hit = Path(tmp) / "qwen.exe"
+            hit.write_text("MZ", encoding="utf-8")
+            with mock.patch.object(catalog.shutil, "which", return_value=None), \
+                    mock.patch.object(catalog, "_npm_bin_dir", return_value=Path(tmp) / "no-npm"), \
+                    mock.patch.object(catalog, "_package_manager_dirs", return_value=[Path(tmp)]), \
+                    mock.patch.object(catalog, "_env_cli_value", return_value=""):
+                w = launcher_gui.LauncherWindow()
+                try:
+                    w._refresh_scan()
+                    item = w.agents.get("generic:qwen-code") or {}
+                    self.assertTrue(item.get("ok"), "非 PATH 目录里的 qwen 没被扫描到")
+                    self.assertEqual(str(item.get("path")), str(hit))
+                    self.assertIn("generic:qwen-code", w._rows, "没进表格")
+                finally:
+                    w.poller.stop()
+                    w.close()
 
 
 @unittest.skipIf(QApplication is None, "需要 PyQt5（系统 Python）")
@@ -220,6 +267,71 @@ class TestProbeWorker(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertFalse(got[0]["ok"])
         self.assertIn("boom", got[0]["warning"])
+
+
+@unittest.skipIf(QApplication is None, "需要 PyQt5（系统 Python）")
+class TestMultiGenericAndLifecycle(unittest.TestCase):
+    def test_multiple_generic_terminals_coexist_without_overwriting(self):
+        """接入 2 个及以上通用通道 CLI 时，_load_terminals 与状态判定不能互相覆盖。"""
+        import json
+        from unittest import mock
+
+        fake_bridges = json.dumps({
+            "platform": "http://127.0.0.1:8000",
+            "terminals": [
+                {"id": "catalog-opencode", "provider": "generic", "name": "OpenCode",
+                 "generic_id": "opencode", "catalog_id": "opencode"},
+                {"id": "catalog-grok-build", "provider": "generic", "name": "Grok Build",
+                 "generic_id": "grok-build", "catalog_id": "grok-build"},
+            ],
+        })
+        w = launcher_gui.LauncherWindow()
+        try:
+            with mock.patch("pathlib.Path.read_text", return_value=fake_bridges):
+                terms = w._load_terminals()
+            self.assertIn("generic", terms)
+            self.assertIn("generic:grok-build", terms)
+            self.assertEqual(terms["generic"]["id"], "catalog-opencode")
+            self.assertEqual(terms["generic:grok-build"]["id"], "catalog-grok-build")
+
+            # 在线心跳状态必须按各自终端名独立匹配，不能串台
+            w._terminals = terms
+            w.agents = {
+                "generic": {"ok": True, "name": "OpenCode", "provider": "generic"},
+                "generic:grok-build": {"ok": True, "name": "Grok Build", "provider": "generic"},
+            }
+            w._online = True
+            w._agents = {"generic": [{"name": "OpenCode"}, {"name": "Grok Build"}]}
+            w._workers = {
+                "OpenCode": {"status": "online"},
+                "Grok Build": {"status": "offline"},
+            }
+            self.assertEqual(w._provider_state("generic")[0], "在线")
+            self.assertEqual(w._provider_state("generic:grok-build")[0], "已接入 · 离线")
+        finally:
+            w.poller.stop()
+            w.close()
+
+    def test_close_event_waits_for_active_stop_and_prep_workers(self):
+        """退出窗口时必须等待 _stop_workers 列表与 _platform_prep_worker 收尾。"""
+        w = launcher_gui.LauncherWindow()
+        waited = []
+
+        class _DummyWorker:
+            def __init__(self, tag):
+                self.tag = tag
+
+            def isRunning(self):
+                return True
+
+            def wait(self, ms):
+                waited.append((self.tag, ms))
+                return True
+
+        w._stop_workers = [_DummyWorker("stop1")]  # type: ignore[list-item]
+        w._platform_prep_worker = _DummyWorker("prep")  # type: ignore[assignment]
+        w.close()
+        self.assertEqual([t for t, _ in waited], ["stop1", "prep"])
 
 
 if __name__ == "__main__":

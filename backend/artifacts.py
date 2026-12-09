@@ -39,7 +39,9 @@ def candidate_paths(text: str) -> list[str]:
     """从正文里提取候选文件路径（去重、保序）。"""
     seen: set[str] = set()
     out: list[str] = []
-    for match in _PATH_RE.finditer(str(text or "")):
+    # 先剥除 URL，避免 https://example.com/reports/test.json 里的路径段被误匹配
+    scrubbed = re.sub(r"https?://\S+", " ", str(text or ""), flags=re.IGNORECASE)
+    for match in _PATH_RE.finditer(scrubbed):
         raw = match.group("path").strip().strip("`'\"")
         if "://" in raw or raw in seen:
             continue
@@ -75,12 +77,14 @@ def ingest(text: str, root: Path | str | None = None,
         if resolved.suffix.lower() not in ALLOWED_SUFFIXES or not resolved.is_file():
             continue
         try:
-            data = resolved.read_text(encoding="utf-8", errors="replace")
+            room = max_bytes - total
+            with resolved.open("rb") as fh:
+                raw_bytes = fh.read(room * 4 + 4096)
+            data = raw_bytes.decode("utf-8", errors="replace")
         except OSError:
             continue
         if not data.strip():
             continue
-        room = max_bytes - total
         if len(data) > room:
             data = data[:room] + "\n…（文件过长，已截断）"
         total += len(data)

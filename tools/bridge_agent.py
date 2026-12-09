@@ -162,36 +162,32 @@ def api(base: str, path: str, body: dict | None = None, timeout: int = 30,
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", "replace")
         try:
-            return json.loads(raw)
+            payload = json.loads(raw)
         except ValueError:
-            return {"error": f"HTTP {exc.code}: {raw[:200]}"}
+            payload = {"error": f"HTTP {exc.code}: {raw[:200]}"}
+        if isinstance(payload, dict):
+            # 带上状态码：上层靠它区分「队列空了」和「Worker 已被平台删掉」
+            # —— 以前的 404 表现和空队列一模一样，桥会永久静默空转。
+            payload.setdefault("_status", exc.code)
+        return payload
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}", "_network_error": True}
 
 
 # ---------------- 任务 → 提示词 ----------------
+# 前缀缓存友好顺序（Prefix Caching）：
+# 1. 全局静态前缀（角色说明 + 固定执行纪律 + findings 交付格式契约）：跨所有任务 100% 一致；
+# 2. 项目级常量前缀（项目 / 目标 / 授权范围 + MCP 工具调用教程 + 平台上下文头部的 ROE/方法论/凭据）：同项目跨任务一致；
+# 3. 单任务动态后缀（上游产出/线索 + 本路分工 + 目标/描述/交付物/验收标准/任务标识/附加参数）：放最后。
+# 同时兼顾 `_clip_middle` 保首尾策略：超长命令行裁剪中间段（上游长文），首部规则契约与尾部本任务要求均完整保留。
 PROMPT_HEAD = """你在执行 RabbitAgents 编排平台派发的一个任务。平台上还有调度器与审查员，你只需把这一件事做完。
 
-项目：{project}
-项目目标：{goal}
-授权范围：{targets}
-{context}
-{lane}
-目标：
-{objective}
-
-要做的事：
-{brief}
-
-交付物：{deliverable}
-验收标准：{acceptance}
-{constraints}
-（任务标识：{title} · 能力 {capability} · 风险 {risk}）
-{payload}
 约束：
 1. 只做授权范围内的事；越界就停下来说明原因，不要"顺手"扩大范围。
 2. **结论必须可复核**：发请求、跑命令、读文件都要留下实际命令/请求与关键输出；
    没有实证的推断标「待核实」，不要写成已确认结论。
 3. 需要时用命令行工具、脚本或资料检索去验证假设 —— 但检索不能替代实际测试；
-   工具与命令遵守上面「工具使用准则」：限速、非破坏、遇异常即停。
+   工具与命令遵守「工具使用准则」：限速、非破坏、遇异常即停。
 4. 不要输出寒暄和过程旁白，最后用 Markdown 给结果正文。
    正文就是答案本身：不要贴你的工具调用记录、不要复述文件原文。
    **输出预算**：正文写结论与证据定位即可，目标控制在 3000 字内；
@@ -203,11 +199,25 @@ PROMPT_HEAD = """你在执行 RabbitAgents 编排平台派发的一个任务。�
    - 需要定位元素用 grep/sed 取 `<form>`、`<script src>`、响应头等关键片段；
    - 同一 URL 已抓过就复用落盘副本，不重复抓；
    - 大文件先给结论与定位（行号/片段），需要全文时再分段读。
-6. {collab_rule}
-7. **够用即止**：达成验收标准就收尾，别为"更全面"继续探索。每多一轮工具调用，
+6. **够用即止**：达成验收标准就收尾，别为"更全面"继续探索。每多一轮工具调用，
    之后每一轮都要重读前面全部内容（实测轮次中位 77 步，单次缓存可达百万 token）。
    新线索写进 findings 就停；同一 URL/文件不重复取；探扫按验收标准做完即止。
-"""
+{findings_contract}
+项目：{project}
+项目目标：{goal}
+授权范围：{targets}
+{mcp_block}{context}
+{lane}协作要求：{collab_rule}
+目标：
+{objective}
+
+要做的事：
+{brief}
+
+交付物：{deliverable}
+验收标准：{acceptance}
+{constraints}（任务标识：{title} · task_id={task_id} · 能力 {capability} · 风险 {risk}）
+{mcp_task_hint}{payload}"""
 
 # 输出与轮次纪律：给运维一个显式开关，而不是只在 prompt 里"希望"模型自觉。
 # 实测轮次中位 77、最大 133，限制能砍掉尾部超长执行；但也可能截断正常任务，
@@ -317,6 +327,29 @@ def _clip_middle(text: str, limit: int) -> str:
 PLAYBOOK_MAX_CHARS = 32000
 UPSTREAM_ITEM_CHARS = 2500
 UPSTREAM_MAX_ITEMS = 6
+_FINDINGS_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]+?)```")
+
+
+def _strip_findings_fence(text: str, has_findings: bool = False) -> str:
+    """剥离上游产出正文里与结构化 findings 重复的 JSON 代码块。"""
+    s = str(text or "")
+    if "findings" not in s or "```" not in s:
+        return s
+
+    def _repl(m: re.Match) -> str:
+        raw = m.group(1).strip()
+        if "findings" not in raw or not raw.startswith("{"):
+            return m.group(0)
+        try:
+            obj = json.loads(raw)
+        except ValueError:
+            return m.group(0)
+        if isinstance(obj, dict) and isinstance(obj.get("findings"), list):
+            if not obj["findings"] or has_findings:
+                return ""
+        return m.group(0)
+
+    return _FINDINGS_FENCE_RE.sub(_repl, s).rstrip()
 
 
 def _context_block(ctx: dict, stats_out: dict | None = None) -> str:
@@ -373,12 +406,23 @@ def _context_block(ctx: dict, stats_out: dict | None = None) -> str:
                 continue
             lines.append(f"#### 上游任务：{item.get('title') or '-'}"
                          f"（{item.get('capability') or '-'}）")
-            for finding in (item.get("findings") or [])[:8]:
-                if isinstance(finding, dict):
-                    sev = str(finding.get("severity") or "?").upper()
-                    lines.append(f"- [{sev}] {finding.get('title') or ''}："
-                                 + _clip(finding.get("detail") or "", 300))
-            body = _clip(item.get("output") or "", UPSTREAM_ITEM_CHARS)
+            item_findings = [f for f in (item.get("findings") or []) if isinstance(f, dict)]
+            for finding in item_findings[:12]:
+                sev = str(finding.get("severity") or "?").upper()
+                conf = str(finding.get("confidence") or "").strip()
+                loc = " ".join(x for x in (
+                    str(finding.get("target") or "").strip(),
+                    str(finding.get("location") or "").strip(),
+                ) if x)
+                tag = f"{sev}/{conf}" if conf else sev
+                where = f" ({_clip(loc, 120)})" if loc else ""
+                lines.append(f"- [{tag}] {finding.get('title') or ''}{where}："
+                             + _clip(finding.get("detail") or "", 300))
+            cleaned_out = _strip_findings_fence(
+                item.get("output") or "",
+                has_findings=bool(item_findings),
+            )
+            body = _clip(cleaned_out, UPSTREAM_ITEM_CHARS)
             if body:
                 lines.append(body)
         sections.append("### 上游已完成的结论（供参考；是否复测、如何复测由你判断）\n" + "\n".join(lines))
@@ -401,22 +445,41 @@ def _context_block(ctx: dict, stats_out: dict | None = None) -> str:
 
     orch = ctx.get("orchestration")
     if isinstance(orch, dict) and orch:
-        lines = [f"- 你在任务树里的角色：{orch.get('role') or '-'}"]
-        if orch.get("brief"):
-            lines.append(f"- 协作要求：{orch['brief']}")
+        role_name = str(orch.get("role") or "-")
         api = orch.get("api") or {}
-        if isinstance(api, dict):
-            for name, desc in api.items():
-                lines.append(f"- 平台接口 {name}：{desc}")
         roster = orch.get("roster") or []
-        if roster:
-            names = []
-            for slot in roster[:8]:
-                if isinstance(slot, dict):
-                    names.append(f"{slot.get('name')}"
-                                 f"（{slot.get('strengths') or slot.get('kind') or '-'}）")
-            if names:
-                lines.append("- 可派分支的终端：" + "、".join(names))
+        if role_name == "executor":
+            # 普通叶子任务：保留按需分叉能力与在线同伴边界，省略 lead 专属管理接口与全员长篇自述
+            lines = ["- 角色：executor（常规单点任务直接做完；确需多入口并行验证或独立复核时才派生子任务，派生后本任务挂起等回传）"]
+            if isinstance(api, dict) and api.get("create_child"):
+                lines.append(f"- 按需派生接口 create_child：{api['create_child']}")
+            if roster:
+                peers = []
+                for slot in roster[:8]:
+                    if not isinstance(slot, dict) or not slot.get("name"):
+                        continue
+                    acc = slot.get("accept") or []
+                    if isinstance(acc, list) and acc and acc != ["不限"]:
+                        peers.append(f"{slot['name']}[{'/'.join(str(x) for x in acc[:3])}]")
+                    else:
+                        peers.append(str(slot["name"]))
+                if peers:
+                    lines.append("- 在线可指名 executor：" + "、".join(peers))
+        else:
+            lines = [f"- 你在任务树里的角色：{role_name}"]
+            if orch.get("brief"):
+                lines.append(f"- 协作要求：{orch['brief']}")
+            if isinstance(api, dict):
+                for name, desc in api.items():
+                    lines.append(f"- 平台接口 {name}：{desc}")
+            if roster:
+                names = []
+                for slot in roster[:8]:
+                    if isinstance(slot, dict):
+                        names.append(f"{slot.get('name')}"
+                                     f"（{slot.get('strengths') or slot.get('kind') or '-'}）")
+                if names:
+                    lines.append("- 可派分支的终端：" + "、".join(names))
         sections.append("### 编排能力（你是 lead 时用得上）\n" + "\n".join(lines))
 
     memories = ctx.get("memories")
@@ -651,10 +714,8 @@ def _mcp_call_block(job: dict, base: str) -> str:
     if not names:
         return ""
     root = base.rstrip("/")
-    # task_id 写进模板：平台靠它把这次调用记进 traffic_log。
-    # 不带的话 Agent 自己发的每一步 Burp 操作都不会落到证据链里 ——
-    # 桥代调（_run_mcp_job）那条路是桥自己拼 body，这里只针对「Agent 主动调」。
-    tid = str((job.get("task") or {}).get("id") or "")
+    # 教程区使用固定占位符 `<本任务task_id>`，保持同项目跨任务前缀 100% 一致以命中 Prefix Cache；
+    # 具体 task_id 在提示词文末动态任务块里显式给出，平台靠它把调用记进 traffic_log。
     # schema 查询示例要带一个具体 server 名，取清单里第一个（通常是 burp）
     srv0 = names[0].split(":", 1)[0] if names else "burp"
     return "\n".join([
@@ -666,8 +727,8 @@ def _mcp_call_block(job: dict, base: str) -> str:
         # 写 127.0.0.1 而不是 '*'，是为了 CMD 下不带引号也能用。
         f"  curl -s --noproxy 127.0.0.1 -X POST {root}/api/mcp/call \\",
         "    -H 'Content-Type: application/json' \\",
-        '    -d \'{"capability":"mcp:<server>:<tool>","task_id":"' + tid + '","arguments":{...}}\'',
-        "（`task_id` 别删，平台靠它把这次调用记到本任务名下；它不影响调用结果。）",
+        '    -d \'{"capability":"mcp:<server>:<tool>","task_id":"<本任务task_id>","arguments":{...}}\'',
+        "（`task_id` 别删：把 `<本任务task_id>` 换成文末任务标识里的 task_id，平台靠它把调用记到本任务名下；它不影响调用结果。）",
         "返回 JSON，`result.output` 是工具原始回包；单次几毫秒，可以反复试、连续调。",
         "回包可能很大（整页 HTML 几十 KB）。**别整段读进上下文**，先看摘要再截断正文：",
         '  ... | jq -r \'.result.output | fromjson | {status_code, response_body_length}\'',
@@ -843,32 +904,36 @@ def build_prompt(job: dict, base: str = "") -> dict:
     context_stats: dict = {}
     context_txt = _context_block(job.get("context") or {}, context_stats)
 
+    # 项目勾了 MCP Server 才有这段：放在项目级固定前缀区（不含逐任务变化的 tid），
+    # 让同项目所有任务的静态规则 + findings 契约 + 项目信息 + MCP 教程 + ROE 共享完整前缀缓存。
+    mcp_txt = _mcp_call_block(job, base)
+    mcp_block = (mcp_txt + "\n") if mcp_txt else ""
+    task_id = str(task.get("id") or "").strip() or "-"
+    mcp_task_hint = f'本任务 MCP 调用 task_id："{task_id}"\n' if (mcp_txt and task_id != "-") else ""
+    # 规划任务不要求 findings（它的产出是计划 JSON），其余任务都要结构化漏洞清单。
+    findings_contract = FINDINGS_CONTRACT if task.get("capability") != "planning" else ""
+
     text = PROMPT_HEAD.format(
+        findings_contract=findings_contract,
         project=project.get("name") or project.get("id") or "-",
         goal=(project.get("goal") or "").strip()[:2000] or "（未填写）",
         targets=", ".join(str(t) for t in targets) or "未声明（按只读处理）",
+        mcp_block=mcp_block,
         context=context_txt,
         lane=lane_block,
+        collab_rule=collab_rule,
         objective=objective,
         brief=brief,
         deliverable=deliverable,
         acceptance=acceptance,
         constraints=constraints_txt,
         title=task.get("title") or "-",
+        task_id=task_id,
         capability=task.get("capability") or "-",
         risk=task.get("risk") or "passive",
+        mcp_task_hint=mcp_task_hint,
         payload=payload_txt,
-        collab_rule=collab_rule,
     )
-    # 项目勾了 MCP Server 才有这段：告诉执行端「Burp 现在能怎么用」。
-    # 加在 findings 契约之前 —— 契约是收尾格式，工具说明属于做法，顺序反了会
-    # 让模型把工具清单当成输出要求的一部分。
-    mcp_txt = _mcp_call_block(job, base)
-    if mcp_txt:
-        text = text + mcp_txt
-    # 规划任务不要求 findings（它的产出是计划 JSON），其余任务都要结构化漏洞清单。
-    if task.get("capability") != "planning":
-        text = text + FINDINGS_CONTRACT
     return {"text": text, "lane": payload.get("lane"), "role": payload.get("role"),
             "context_stats": context_stats}
 
@@ -1000,116 +1065,133 @@ def _claude_error_text(stdout: str) -> str:
     return "\n".join(b for b in bits if b.strip())
 
 
-def detect_cli_failure_for(provider: str, stdout: str, stderr: str, body: str) -> dict | None:
-    """按 provider 选扫描范围。
+def _dsh_error_text(stdout: str) -> str:
+    """从 dsh 的 --json 事件流里只挑出结构化错误。
 
-    pi 的事件流里带着完整对话历史与 system prompt，扫全文会大量误判
-    （见 _pi_error_text 的说明）；claude 自从改走 stream-json 之后同理
-    （见 _claude_error_text）。
+    和 claude/pi 同一个坑：dsh 用 --json 时 stdout 是整段 NDJSON（含工具调用、
+    命中的 HTTP 响应、最终正文）。渗透任务里随手就会出现
+    `HTTP/1.1 401 Unauthorized`、`Authentication required` —— 以前这里退回去扫
+    整段 stdout，把一份完整报告判成「CLI 未登录」直接丢弃。
 
-    所以这两个 provider **只扫结构化错误字段 + 最终正文**，
-    绝不拿整段事件流去匹配关键字。其它 provider 维持「扫全文」的老行为 ——
-    它们的输出本来就只是结果正文，没有这层噪音。
+    只认结构化错误：type=error / is_error / 显式 error 字段。
+    """
+    bits: list[str] = []
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        kind = str(obj.get("type") or obj.get("event") or "")
+        if kind in ("error", "fatal", "turn.failed") or obj.get("is_error"):
+            bits.append(str(obj.get("error") or obj.get("message")
+                            or obj.get("result") or obj.get("detail") or ""))
+    return "\n".join(b for b in bits if b.strip())
 
-    codex / gemini 的 auth 命中后再换成各自的登录指引 —— 全局模式表里的
+
+def _looks_like_cli_error_banner(body: str) -> bool:
+    """这段「正文」看起来是 CLI 自己的错误横幅，而不是一份交付物？
+
+    判据刻意保守：必须**短**，且不像报告/代码/HTTP 原文。真实报告里出现
+    `401 Unauthorized` 属于取证内容，绝不能据此判失败；而 CLI 真没登录时，
+    正文通常只有一两行 `Authentication required. Please use /login`。
+    """
+    text = (body or "").strip()
+    if not text or len(text) > 500:
+        return False
+    low = text.lower()
+    # 抓到的是目标站点的响应原文：那是证据，不是 CLI 报错。
+    if "http/1." in low or "http/2" in low or "<html" in low:
+        return False
+    # markdown 报告/表格/代码块 —— 明显是交付物。
+    if re.search(r"(?m)^(#{1,4}\s|\|\s*-{2,}|\x60\x60\x60)", text):
+        return False
+    return True
+
+
+def detect_cli_failure_for(provider: str, stdout: str, stderr: str, body: str,
+                           returncode: int = 0, used_json: bool = False,
+                           is_error: bool = False) -> dict | None:
+    """按 provider 决定「扫哪里」，避免把交付物里的字样当成 CLI 报错。
+
+    背景（都是真事故）
+    ------------------
+    - pi / claude / codex / gemini 的事件流里带着完整对话与 system prompt，
+      扫全文会把「正常回答」判成未登录（见各自 `_*_error_text`）。
+    - dsh --json、codebuddy、generic 的输出本来就是**结果正文**，但渗透报告
+      里天然出现 `HTTP/1.1 401 Unauthorized`、`Authentication required` ——
+      这些是取证证据，不是 CLI 自己的失败信号。以前一律扫全文，等于「谁扫到
+      未授权页面，谁的整份报告就被丢掉」，任务被标 Failed 且原因错误。
+
+    现在的规则
+    ----------
+    1. 结构化错误（事件流里的 error / is_error）永远优先，命中就按失败处理；
+    2. 退出码非 0 或结构化 is_error：说明这次执行确实出错，允许扫正文与 stderr；
+    3. 正常退出且没有结构化错误：只认「短错误横幅」形式的正文
+       （见 `_looks_like_cli_error_banner`），完整报告里的字样一律不算。
+
+    认证类命中的提示文案按 provider 换成本家的登录指引 —— 全局模式表里的
     auth 文案是 WorkBuddy/pi 写的，张冠李戴会误导用户去跑错命令。
     """
     if provider == "pi":
+        # pi 的历史行为保持不变：只认 stopReason/error 事件。
         err_text = _pi_error_text(stdout)
-        if not err_text:
-            return None
-        return detect_cli_failure(err_text, "", "")
-    if provider in ("claude", "codex", "gemini"):
-        # 三家的 stream-json 都带完整对话/系统提示，扫全文必误判（见各自
-        # _*_error_text 的说明）：只扫结构化错误字段 + 最终正文与 stderr。
-        err_text = (_claude_error_text if provider == "claude"
-                    else _codex_error_text if provider == "codex"
-                    else _gemini_error_text)(stdout)
-        # 结构化错误优先；没有就只扫最终正文与 stderr —— 事件流不参与匹配。
-        hit = detect_cli_failure(err_text or body, stderr, "")
-        if hit and provider in _CLI_AUTH_HINTS and hit["kind"] == "auth":
-            hit = {**hit, "message": _CLI_AUTH_HINTS[provider]}
-        return hit
-    return detect_cli_failure(stdout, stderr, body)
+        return detect_cli_failure(err_text, "", "") if err_text else None
+
+    is_stream = provider in ("claude", "codex", "gemini") or (
+        provider == "dsh" and (used_json or str(stdout or "").lstrip().startswith("{")))
+
+    structured = ""
+    if is_stream:
+        structured = {
+            "claude": _claude_error_text,
+            "codex": _codex_error_text,
+            "gemini": _gemini_error_text,
+            "dsh": _dsh_error_text,
+        }[provider](stdout)
+
+    if structured:
+        hit = detect_cli_failure(structured, stderr, "")
+    elif returncode != 0 or is_error:
+        # 确实失败了才允许扫全文（含工具输出）：这是排障信息最全的一路。
+        # 注意 detect_cli_failure 只吃前两个参数，正文必须显式传进第一个位置。
+        hit = detect_cli_failure(body if is_stream else (stdout or body), stderr, "")
+    else:
+        # 正常退出：只认 stderr 与「短错误横幅」，完整报告里的 401/未授权字样不算。
+        banner = body if _looks_like_cli_error_banner(body) else ""
+        hit = detect_cli_failure(banner, stderr, "")
+
+    if hit and provider in _CLI_AUTH_HINTS and hit["kind"] == "auth":
+        hit = {**hit, "message": _CLI_AUTH_HINTS[provider]}
+    return hit
+
 
 
 # ---------------- provider ----------------
-# shim 里的 Node 入口：npm 与 pi 自带启动器都写成 "%~dp0<相对路径>.js"，
-# 少数生成器写成 %dp0%，两种都认。
-_SHIM_ENTRY_RE = re.compile(r"%(?:~dp0|dp0%|dp0)([^\"'\r\n\t ;|&<>]*)", re.IGNORECASE)
-_SHIM_NODE_RE = re.compile(r"SET\s+\"?node=(?P<v>[^\"\r\n]+)\"?", re.IGNORECASE)
-
-
-def shim_entry_argv(bin_: str) -> list[str]:
-    """把 .cmd/.bat shim 还原成 `node <入口.js>` 直调，绕开 cmd.exe 的二次解析。
-
-    为什么必须绕开（2026-11-09 实测）
-    --------------------------------
-    `cmd /c 某.cmd -p "提示词"` 这条路上，提示词还要过 cmd.exe 一遍解析，
-    而 cmd **不认跨行参数**：字符串里的换行被当作命令结束，后面的内容直接丢。
-    桥的提示词（build_prompt 的 PROMPT_HEAD）第二行就是空行，于是外部 Agent
-    只收到第一行「你在执行 RabbitAgents 编排平台派发的一个任务。…」，
-    项目 / 项目目标 / 授权范围 / 要做的事 / 交付物 / 验收标准全部丢失 ——
-    表现是 Agent 回一句「不知道要做什么」，或者自己瞎猜着去翻文件。
-
-    直接 `node <入口.js> [...]` 让参数原样进 CreateProcess，不经过 shell，
-    换行、引号、`&` `|` `^` `(` `)` 都不再有特殊含义。
-
-    只有「shim 是真实文件 + 入口文件存在 + 找得到 node」三条同时成立才返回
-    直调 argv；任何一条不成立都返回 [] 让调用方回落 cmd /c —— 解析失败
-    绝不能变成「CLI 起不来」。
-    """
-    if os.name != "nt" or not bin_.lower().endswith((".cmd", ".bat")):
-        return []
-    shim = Path(bin_)
-    if not shim.is_file():
-        return []
-    try:
-        text = shim.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    # 先认原生 .exe 入口：新版 Claude Code 的 .cmd 直接指向 claude.exe。
-    # 这类 shim 不需要 node，更不该套 cmd /c —— 直调 exe 能把命令行上限
-    # 从 cmd.exe 的 8191 提到 CreateProcess 的 32767，也顺带消掉二次解析。
-    # 必须放在下面 node 检查之前：exe shim 里根本没有 SET node=。
-    for match in _SHIM_ENTRY_RE.finditer(text):
-        rel = match.group(1).strip().lstrip("\\/")
-        if rel.lower().endswith(".exe"):
-            entry = shim.parent / rel.replace("\\", "/")
-            if entry.is_file():
-                return [str(entry)]
-    node = ""
-    m = _SHIM_NODE_RE.search(text)
-    if m:
-        cand = m.group("v").strip()
-        # shim 里既可能写死绝对路径，也可能就是 `node` 本身（pi.cmd 是后者）
-        node = cand if os.path.isabs(cand) and Path(cand).is_file() else ""
-    node = node or shutil.which("node") or ""
-    if not node:
-        return []
-    for match in _SHIM_ENTRY_RE.finditer(text):
-        rel = match.group(1).strip().lstrip("\\/")
-        if not rel.lower().endswith((".js", ".cjs", ".mjs")):
-            continue
-        entry = shim.parent / rel.replace("\\", "/")
-        if entry.is_file():
-            return [node, str(entry)]
-    return []
-
-
-def cli_argv(bin_: str) -> list[str]:
-    """把要执行的 CLI 定型成 argv。
-
-    .cmd/.bat shim 优先「直调 node 入口」（见 shim_entry_argv 的实测说明：
-    cmd /c 会把跨行提示词截断在第一个换行处），拆不出来才回落 cmd /c 包一层
-    —— npm shim 直接进 subprocess 参数列表在不同 Python/Node 组合下行为不一致。
-    """
-    if os.name == "nt" and bin_.lower().endswith((".cmd", ".bat")):
-        direct = shim_entry_argv(bin_)
-        if direct:
-            return direct
-        return ["cmd", "/c", bin_]
-    return [bin_]
+# shim 解析搬到了 tools/_runtime.py：探针/启动器只需要这一小段逻辑，
+# 不该为了它把整个桥模块（含 concurrent.futures 等）拖进来。
+# 这里保留同名符号作为稳定入口，既有调用方与测试无需改动。
+try:  # 作为包导入（tests: from tools import bridge_agent）
+    from . import _runtime as _rt
+    _SHIM_ENTRY_RE = _rt._SHIM_ENTRY_RE
+    _SHIM_NODE_RE = _rt._SHIM_NODE_RE
+    _SHIM_QUOTED_ENTRY_RE = _rt._SHIM_QUOTED_ENTRY_RE
+    cli_argv = _rt.cli_argv
+    shim_entry_argv = _rt.shim_entry_argv
+except ImportError:  # 作为脚本运行（python tools/bridge_agent.py）
+    # 以前这里写的是 `from tools import _runtime`：脚本模式下 sys.path[0] 就是
+    # tools/，机器上若装着 PyPI 的同名 `tools` 包，就会被它截胡并抛 ImportError
+    # （「桥一启动就崩」且看不出原因）。这里直接按顶层模块导入 _runtime。
+    import _runtime as _rt  # type: ignore[no-redef]
+    _SHIM_ENTRY_RE = _rt._SHIM_ENTRY_RE
+    _SHIM_NODE_RE = _rt._SHIM_NODE_RE
+    _SHIM_QUOTED_ENTRY_RE = _rt._SHIM_QUOTED_ENTRY_RE
+    cli_argv = _rt.cli_argv
+    shim_entry_argv = _rt.shim_entry_argv
 
 
 CLI_PATH_ENV = {
@@ -1122,18 +1204,45 @@ CLI_PATH_ENV = {
 }
 
 
+def _cli_usable(p: str) -> bool:
+    """候选文件是否真能执行。优先用 catalog.cli_usable（认空壳 .cmd）。"""
+    if not p:
+        return False
+    try:
+        from backend import catalog as _cat
+        return bool(_cat.cli_usable(p))
+    except Exception:  # noqa: BLE001 - 独立运行/裁剪环境：退回纯 is_file
+        try:
+            return Path(p).is_file()
+        except OSError:
+            return False
+
+
 def _find_cli(name: str) -> str:
-    """定位 CLI：UI 配置的本地路径 → PATH → 各自安装习惯。找不到给一句能落地的提示。"""
+    """定位 CLI：UI 配置的本地路径 → PATH → 目录扫描（包管理器/安装习惯）。
+
+    与网页端、启动器共用 backend.catalog 的扫描口径 —— 否则「平台显示已装、
+    桥却说找不到」这种分裂会一直存在（典型：WinGet/Scoop/pnpm 目录不在 PATH）。
+    """
     configured = (os.environ.get(CLI_PATH_ENV.get(name, "") or "") or "").strip()
-    if configured and Path(configured).is_file():
+    if configured and _cli_usable(configured):
         return configured
     found = shutil.which(name)
-    if found:
+    # PATH 上命中空壳 .cmd（卸载残留、入口已删）时继续往下找，
+    # 别把一个「看着在、跑起来必报错」的路径交给桥。
+    if found and _cli_usable(found):
         return found
+    try:
+        from backend import catalog as _cat
+        hit = str(_cat.scan_provider(name).get("path") or "")
+    except Exception:  # noqa: BLE001 - 目录模块不可用时保持原有行为
+        hit = ""
+    if hit and _cli_usable(hit):
+        return hit
     if name == "pi":
         home = Path.home() / ".pi" / "agent" / "bin"
         for cand in (home / "pi.cmd", home / "pi", home / "pi.ps1"):
-            if cand.is_file():
+            if _cli_usable(str(cand)):
                 return str(cand)
     raise RuntimeError(
         f"找不到 {name} CLI：确认已安装并在 PATH 上，或用 --{name}-bin 指定完整路径"
@@ -1305,14 +1414,26 @@ def dsh_invocation(args: argparse.Namespace) -> dict:
     if dsh_model:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         patch = STATE_DIR / "dsh-model.patch.yml"
-        patch.write_text(
+        content = (
             "- id: agent-default-model\n"
             "  config:\n"
-            f"    model: {json.dumps(dsh_model, ensure_ascii=False)}\n",
-            encoding="utf-8",
+            f"    model: {json.dumps(dsh_model, ensure_ascii=False)}\n"
         )
-        argv += ["--patch", str(patch)]
-        reason += f"（模型 {dsh_model} 经临时 patch 覆盖）"
+        # 并发 4 时四个 dsh 共用同一个 patch 文件：非原子写入会让另一个进程
+        # 读到半截 YAML（Windows 上还直接报 sharing violation）。内容没变就
+        # 不重写，变了就临时文件 + os.replace 原子替换。
+        try:
+            if not patch.is_file() or patch.read_text(encoding="utf-8") != content:
+                tmp = patch.with_name(f"{patch.name}.{os.getpid()}.tmp")
+                tmp.write_text(content, encoding="utf-8")
+                os.replace(tmp, patch)
+        except OSError:
+            # 写不了就让 dsh 用 profile 里的默认模型，而不是让整个任务崩掉
+            print(f"[!] 写模型 patch 失败（{patch}），本次沿用 profile 默认模型")
+            dsh_model = ""
+        else:
+            argv += ["--patch", str(patch)]
+            reason += f"（模型 {dsh_model} 经临时 patch 覆盖）"
     permission = getattr(args, "dsh_permission", "") or ""
     if permission:
         env["DSH_PERMISSION_MODE"] = permission
@@ -1360,8 +1481,16 @@ def provider_argv(provider: str, prompt: str, args: argparse.Namespace,
         inv = dsh_invocation(args)
         return [*inv["argv"], prompt] if inv["prompt_via"] == "argv" else list(inv["argv"])
     if provider == "codebuddy":
+        cb_target = args.cb_bin or _cb_bin()
+        cb_low = cb_target.lower()
+        if cb_low.endswith((".cmd", ".bat", ".exe")):
+            head = cli_argv(cb_target)
+        elif cb_low.endswith((".js", ".mjs", ".cjs")) or "." not in os.path.basename(cb_target):
+            head = [_cli_node(), cb_target]
+        else:
+            head = [cb_target]
         return [
-            _cli_node(), args.cb_bin or _cb_bin(),
+            *head,
             "-p", prompt,
             "--output-format", "json",
             "--tools", args.cb_tools,
@@ -1504,6 +1633,8 @@ def provider_argv(provider: str, prompt: str, args: argparse.Namespace,
         # 提示词投递方式（argv/stdin）由配置决定，argv 里不拼则返回纯命令。
         cfg = _generic_cfg(args)
         argv, _stdin = generic_provider.argv_for(cfg, prompt)
+        if argv:
+            argv = [*cli_argv(argv[0]), *argv[1:]]
         return argv
     raise ValueError(f"未知 provider: {provider}")
 
@@ -2223,12 +2354,31 @@ def parse_output(provider: str, stdout: str, json_mode: bool = False,
     return text, {}
 
 
+_ACTIVE_EXECS: dict[str, str] = {}   # execution_id -> execution_id（同一进程内所有在飞执行）
+_ACTIVE_LOCK = threading.Lock()
+
+# 正在跑的 CLI 子进程集合 + 全局停机信号：Ctrl+C 时先把子进程树收掉，
+# 否则 pool.shutdown(wait=True) 会等到 CLI 自己结束（最长 --timeout 7200s），
+# 用户看到的就是「按了 Ctrl+C 却退不出去」。
+_ACTIVE_PROCS: set = set()
+_PROCS_LOCK = threading.Lock()
+_SHUTDOWN = threading.Event()
+
+
 class _Heartbeat(threading.Thread):
     """任务执行期间续心跳：平台 60s 收不到心跳就把 Worker 判离线。
 
-    心跳同时承担**任务租约续期**：payload 带 inflight_ids（本任务自己的
-    execution_id），平台对属于本 Worker 的 Running 执行顺延 lease_until。
-    没有这层续约，CLI 跑超过 task_timeout 的任务会被 Supervisor 当失联回收。
+    心跳同时承担**任务租约续期**：payload 带 inflight_ids，平台对属于本
+    Worker 的 Running 执行顺延 lease_until。没有这层续约，CLI 跑超过
+    task_timeout 的任务会被 Supervisor 当失联回收。
+
+    并发正确性（2026-12-09 修）
+    --------------------------
+    以前每个任务各起一个心跳线程，payload 里**不带 inflight**，而平台侧
+    `workers.heartbeat()` 会无条件 `inflight = int(payload.inflight or 0)` ——
+    于是并发 4 时，每个心跳都把 inflight 刷回 0，负载指标永远是 0。
+    现在所有在飞执行登记到进程级 `_ACTIVE_EXECS`，每条心跳上报**全量**
+    inflight 与 inflight_ids，任一任务的心跳都能把同伴的租约一起续上。
     """
 
     def __init__(self, base: str, worker_id: str, every: float = 20.0,
@@ -2249,15 +2399,30 @@ class _Heartbeat(threading.Thread):
         if self.max_concurrency:
             payload["max_concurrency"] = self.max_concurrency
         if self.execution_id:
+            with _ACTIVE_LOCK:
+                _ACTIVE_EXECS[self.execution_id] = self.execution_id
             payload["inflight_ids"] = [self.execution_id]
-        while not self._stop.wait(self.every):
-            try:
-                api(self.base, f"/api/workers/{self.worker_id}/heartbeat", payload, timeout=10)
-            except Exception:  # noqa: BLE001 - 心跳失败不该打断任务
-                pass
+        try:
+            while not self._stop.wait(self.every):
+                with _ACTIVE_LOCK:
+                    ids = list(_ACTIVE_EXECS.values())
+                payload["inflight"] = len(ids)
+                payload["inflight_ids"] = ids
+                try:
+                    api(self.base, f"/api/workers/{self.worker_id}/heartbeat",
+                        payload, timeout=10)
+                except Exception:  # noqa: BLE001 - 心跳失败不该打断任务
+                    pass
+        finally:
+            if self.execution_id:
+                with _ACTIVE_LOCK:
+                    _ACTIVE_EXECS.pop(self.execution_id, None)
 
     def stop(self) -> None:
         self._stop.set()
+        if self.execution_id:
+            with _ACTIVE_LOCK:
+                _ACTIVE_EXECS.pop(self.execution_id, None)
 
 
 # 这些 provider 的无头模式会持续往 stdout 吐事件行 —— 才有「静默判死」的信号可言。
@@ -2334,42 +2499,59 @@ def _spawn_collect(argv: list[str], input_text: str | None, env: dict, cwd,
         # 交给 _decode_cli_line 处理，否则 WSL/GBK 的输出全是乱码。
         env=env,
         cwd=str(cwd) if cwd else None,
+        # 桥常以无窗口方式运行；不隐藏的话每跑一个 CLI 就在用户屏幕上闪一个黑框。
+        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        start_new_session=(os.name != "nt"),
     )
-    if input_text is not None:
-        # 大提示词一次性写入：子进程不读也不会死锁（写入阻塞时读线程
-        # 迟早腾空缓冲区）；子进程提前退出则管道断开，交给 returncode 分支。
-        try:
-            proc.stdin.write(input_text.encode("utf-8"))
-            proc.stdin.flush()
-        except (OSError, ValueError):
-            pass
-        try:
-            proc.stdin.close()
-        except (OSError, ValueError):
-            pass
-
     out_lines: list[str] = []
     err_lines: list[str] = []
     lock = threading.Lock()
     last_event = time.monotonic()
+    with _PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
+    # 输出总量上限：渗透工具的原始 dump 动辄几十上百 MB，以前全部堆在内存里，
+    # 一次大输出就能把整个桥进程 OOM 掉（连带同进程其它并发任务一起死）。
+    # 超限后只保留首 2MB 与滚动尾部，但**继续排空管道**（不能让子进程写阻塞）。
+    max_bytes = 24 * 1024 * 1024
+    kept_bytes = {"n": 0}
 
     def _pump(pipe, sink: list[str]) -> None:
         nonlocal last_event
         for raw in iter(pipe.readline, b""):
             with lock:
-                sink.append(_decode_cli_line(raw))
+                kept_bytes["n"] += len(raw)
+                if kept_bytes["n"] <= max_bytes or len(sink) < 200:
+                    sink.append(_decode_cli_line(raw))
+                elif sink:
+                    # 尾部覆盖：保留最近的内容，前面的大块直接丢
+                    sink[-1] = _decode_cli_line(raw)
                 last_event = time.monotonic()
         try:
             pipe.close()
         except OSError:
             pass
 
+    # 先启动 stdout/stderr 读线程再写 stdin，避免大提示词写满 OS 管道缓冲时子进程先写 stdout 导致死锁
     readers = [
         threading.Thread(target=_pump, args=(proc.stdout, out_lines), daemon=True),
         threading.Thread(target=_pump, args=(proc.stderr, err_lines), daemon=True),
     ]
     for t in readers:
         t.start()
+
+    if input_text is not None:
+        def _feed_stdin() -> None:
+            try:
+                proc.stdin.write(input_text.encode("utf-8"))
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                pass
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+        threading.Thread(target=_feed_stdin, daemon=True).start()
 
     deadline = time.monotonic() + max(5.0, float(hard_timeout))
     kind = ""
@@ -2383,14 +2565,31 @@ def _spawn_collect(argv: list[str], input_text: str | None, env: dict, cwd,
         if time.monotonic() >= deadline:
             kind = "hard"
             break
+        if _SHUTDOWN.is_set():
+            kind = "hard"
+            break
     if kind:
-        proc.kill()
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=10)
     except subprocess.TimeoutExpired:  # pragma: no cover - kill 后仍不退的极端情况
         pass
     for t in readers:
         t.join(timeout=3)
+    with _PROCS_LOCK:
+        _ACTIVE_PROCS.discard(proc)
     return "".join(out_lines), "".join(err_lines), proc.returncode or 0, kind
 
 
@@ -2500,9 +2699,11 @@ def run_job(job: dict, provider: str, args: argparse.Namespace,
         # 压缩时保首尾：开头是项目/目标/ROE，结尾是验收标准与 findings 契约，
         # 只砍中间可再生的上游结论；stdin 投递不受此限。
         argv_chars = sum(len(str(a)) for a in argv) + 2 * len(argv)
-        argv_limit = (ARGV_SAFE_CHARS_CMD
-                      if str(argv[0]).lower().endswith((".cmd", ".bat"))
-                      else ARGV_SAFE_CHARS)
+        is_cmd_wrapped = (
+            any(str(a).lower().endswith((".cmd", ".bat")) for a in argv[:3])
+            or (len(argv) >= 2 and os.path.basename(str(argv[0])).lower() in ("cmd", "cmd.exe"))
+        )
+        argv_limit = ARGV_SAFE_CHARS_CMD if is_cmd_wrapped else ARGV_SAFE_CHARS
         if stdin_text is None and argv_chars > argv_limit:
             orig = prompt
             limit = max(2000, len(orig) - (argv_chars - argv_limit) - 256)
@@ -2556,11 +2757,19 @@ def run_job(job: dict, provider: str, args: argparse.Namespace,
             # 而且**每次重试都带同一个 id**，于是一直撞同一堵墙，重试次数耗尽后
             # 任务判死 —— 明明换一个全新会话就能干。
             # 这里把它当成可降级错误：丢掉 resume 重跑一次。
-            # 只针对平台带回的 resume_sid；用户手动配的 --claude-session 不动
+            # 只针对平台带回的 resume_sid；用户手动配的 --*-session 不动
             # （那是显式配置，失败了应该如实报出来，而不是悄悄换会话）。
-            if (provider == "claude" and try_i == 1 and resume_sid
-                    and not (getattr(args, "claude_session", "") or "").strip()
-                    and "no conversation found" in err_low + (stdout or "").lower()):
+            _SESSION_GONE = ("no conversation found", "session not found",
+                             "unknown session", "unknown thread", "thread not found",
+                             "cannot resume", "invalid session")
+            _explicit_session = bool(
+                (getattr(args, "claude_session", "") or "").strip() if provider == "claude"
+                else (getattr(args, "codex_session", "") or "").strip() if provider == "codex"
+                else (getattr(args, "gemini_session", "") or "").strip()
+            )
+            if (provider in ("claude", "codex", "gemini") and try_i == 1 and resume_sid
+                    and not _explicit_session and returncode != 0
+                    and any(m in err_low + (stdout or "").lower() for m in _SESSION_GONE)):
                 meta["resume_dropped"] = True
                 meta["resume_dropped_sid"] = resume_sid
                 resume_sid = ""
@@ -2607,12 +2816,25 @@ def run_job(job: dict, provider: str, args: argparse.Namespace,
         #     Authentication required. Please use /login command to sign in
         #     dsh: QUOTA: Insufficient Balance (request_id: ...)
         # 早期这里直接当成功上报，平台显示 Completed、产出却是一句错误提示。
-        failure = detect_cli_failure_for(provider, stdout, stderr, body)
+        failure = detect_cli_failure_for(
+            provider, stdout, stderr, body,
+            returncode=int(returncode or 0),
+            used_json=bool(meta.get("json")),
+            is_error=bool(extra.get("is_error")),
+        )
         if failure:
             return {
                 "ok": False,
                 "output": failure["message"],
                 "data": {**meta, "cli_failure": failure["kind"], "raw_tail": body[-400:]},
+                "latency_ms": latency,
+            }
+        if extra.get("is_error") or (extra.get("error") and not body):
+            err_msg = str(extra.get("error") or body or "CLI 返回错误标志")[:1500]
+            return {
+                "ok": False,
+                "output": err_msg,
+                "data": {**meta, "cli_failure": "cli_error"},
                 "latency_ms": latency,
             }
         if returncode != 0:
@@ -2811,20 +3033,42 @@ def _run_and_report(job: dict, provider: str, args: argparse.Namespace,
     task = job.get("task") or {}
     _cap = str(task.get("capability") or "")
     if _cap.startswith("mcp:"):
-        # 不启 CLI：这类任务没有「让模型想」的部分，直接让平台把工具调了
+        # 不启 CLI：这类任务没有「让模型想」的部分，直接让平台把工具调了。
+        # MCP 调用最长 300s，而 Worker 60s 没心跳就判离线 —— 必须自己续心跳，
+        # 否则一次慢工具调用就会让整台桥被回收。
         print(f"[m] MCP 任务，转交平台网关执行：{_cap}")
-        result = _run_mcp_job(job, base)
+        heart = None
+        if base and worker_id and getattr(args, "heartbeat", 20.0):
+            heart = _Heartbeat(base, worker_id, getattr(args, "heartbeat", 20.0),
+                               getattr(args, "concurrency", 0),
+                               execution_id=str(job.get("execution_id") or ""))
+            heart.start()
+        try:
+            result = _run_mcp_job(job, base)
+        finally:
+            if heart is not None:
+                heart.stop()
     else:
         result = run_job(job, provider, args, base=base, worker_id=worker_id)
     _data = result.get("data") or {}
     _steps = _data.get("steps") or []
     print(f"[<] {'成功' if result.get('ok') else '失败'} · {len(result.get('output') or '')} 字符 · "
           f"{result.get('latency_ms')}ms · 过程步骤 {len(_steps)} 个")
-    outcome = api(base, f"/api/workers/{worker_id}/report", {
-        "task_id": task.get("id"),
-        "execution_id": job.get("execution_id"),
-        "result": result,
-    }, timeout=90)
+    outcome: dict = {}
+    for _try in range(4):
+        outcome = api(base, f"/api/workers/{worker_id}/report", {
+            "task_id": task.get("id"),
+            "execution_id": job.get("execution_id"),
+            "result": result,
+        }, timeout=90)
+        # 5xx 同样要重试：平台重启、SQLite 短暂锁冲突都会回 503/500，
+        # 而这一份产出可能是几小时的活 —— 只按「网络错误」重试等于把结果扔了。
+        if not outcome.get("_network_error") and int(outcome.get("_status") or 0) < 500:
+            break
+        time.sleep(2 ** _try)  # 1, 2, 4, 8s
+    else:
+        print(f"[!] 回报失败（已重试 4 次）：{json.dumps(outcome, ensure_ascii=False)[:300]}"
+              " —— 结果可能丢失，请检查平台是否在线")
     print(f"[=] 平台回执：{json.dumps(outcome.get('outcome') or outcome, ensure_ascii=False)[:300]}")
     return bool(result.get("ok"))
 
@@ -2869,6 +3113,26 @@ def loop(base: str, provider: str, worker_id: str, args: argparse.Namespace) -> 
                 continue
 
             claimed = api(base, f"/api/workers/{worker_id}/claim", {}, timeout=60)
+            if claimed.get("_network_error"):
+                print(f"[!] 拉取任务失败（{claimed.get('error')}），退避重试")
+                time.sleep(min(max(args.poll, 2.0), 10.0))
+                continue
+            _st = int(claimed.get("_status") or 0)
+            if _st == 404:
+                # Worker 已被平台删除（重建库 / 界面上移除过）：以前这里和
+                # 「队列空了」一模一样，桥会永久空转且不给任何提示。
+                print(f"[!] 平台不认识这个 Worker（{claimed.get('error')}），重新注册……")
+                try:
+                    worker_id = load_worker(base, provider, args.name, args)
+                    print(f"[i] 已重新注册：{worker_id}")
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[!] 重新注册失败：{type(exc).__name__}: {exc}，稍后重试")
+                    time.sleep(min(max(args.poll, 3.0), 15.0))
+                continue
+            if _st >= 500:
+                print(f"[!] 平台暂时不可用（HTTP {_st}：{claimed.get('error')}），退避重试")
+                time.sleep(min(max(args.poll, 3.0), 15.0))
+                continue
             job = claimed.get("job")
             if not job:
                 idle += 1
@@ -2893,7 +3157,19 @@ def loop(base: str, provider: str, worker_id: str, args: argparse.Namespace) -> 
                     done += 1
                 return 0
     finally:
-        pool.shutdown(wait=True)
+        if _SHUTDOWN.is_set():
+            # 停机：先把所有子进程树收掉，再让线程池放弃排队中的任务。
+            # 不这么做，pool.shutdown(wait=True) 会一直等到 CLI 自己结束。
+            with _PROCS_LOCK:
+                procs = list(_ACTIVE_PROCS)
+            for p in procs:
+                try:
+                    _rt.kill_tree(getattr(p, "pid", 0) or 0)
+                except Exception:  # noqa: BLE001
+                    pass
+            pool.shutdown(wait=False, cancel_futures=True)
+        else:
+            pool.shutdown(wait=True)
 
 
 def dry_run(provider: str, args: argparse.Namespace) -> int:
@@ -3169,6 +3445,8 @@ def main() -> int:
     try:
         return loop(args.base, args.provider, worker_id, args)
     except KeyboardInterrupt:
+        # 先置停机信号，让 loop 的 finally 去收子进程树；这里只负责把话说清楚。
+        _SHUTDOWN.set()
         print("\n[·] 收到 Ctrl+C，桥退出（任务若在飞行中，平台会按超时/重启恢复处理）")
         return 0
 

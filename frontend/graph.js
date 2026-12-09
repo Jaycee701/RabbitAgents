@@ -189,11 +189,14 @@
       // 发现 → 父资产：取指向它的那条边的另一端
       const badge = new Map(); // assetId -> { total, critical, high, medium, low, info }
       const parentOfFinding = new Map();
+      // 节点表：原来这里是 E×N 的 .find()（124 节点 × 130 边 = 上万次线性查找），
+      // 每轮 SSE 都要跑一遍。
+      const byId = new Map(all.map((n) => [n.id, n]));
       for (const e of edges) {
         const from = e.from || e.src, to = e.to || e.dst;
-        const f = findings.find((n) => n.id === to);
-        const a = all.find((n) => n.id === from && n.type === "asset");
-        if (f && a) parentOfFinding.set(f.id, a.id);
+        const f = byId.get(to);
+        const a = byId.get(from);
+        if (f && f.type === "finding" && a && a.type === "asset") parentOfFinding.set(f.id, a.id);
       }
       for (const f of findings) {
         const aid = parentOfFinding.get(f.id);
@@ -1006,15 +1009,23 @@
 
   /* ---------------- 数据 ---------------- */
 
+  let _loadGen = 0;
+  let _resizeHandler = null;
+
   async function load(force) {
-    if (S.loading) return;
+    const gen = ++_loadGen;
+    const pid = S.pid;
     S.loading = true;
     try {
-      const d = await api(`/api/projects/${S.pid}/attack-graph`);
+      const d = await api(`/api/projects/${pid}/attack-graph`);
+      if (gen !== _loadGen || pid !== S.pid) return;
       const changed = force || d.signature !== S.sig;
       S.data = d;
       S.sig = d.signature;
       S.lastAt = Date.now();
+      // 数据没变、容器也不存在时不要重新 layout + paint：
+      // 那是白跑一遍上千行的 SVG 重建（还会把用户选中的节点闪烁一下）。
+      if (!changed && S.box) { paintSummary(); return; }
       if (S.sel && !(d.nodes || []).some((n) => n.id === S.sel)) S.sel = "";
       // 聚焦链路的节点若被 SSE 刷新删掉，整图会因 pathNodes 全不命中而全暗卡死。
       // 数据变了（signature 变）且聚焦目标不在了 → 彻底清掉聚焦。
@@ -1038,7 +1049,7 @@
         const stale = /not found|HTTP 404/i.test(String(e.message || ""));
         box.innerHTML = `<div class="ag-empty"><h3>${stale ? "后端还是旧代码" : "读取失败"}</h3>
           <p>${stale
-            ? "/api/projects/{id}/attack-graph 未注册。前端刷新就生效，<b>后端进程必须重启</b>：<br>一键关闭.bat → 一键开启.bat"
+            ? "/api/projects/{id}/attack-graph 未注册。前端刷新就生效，<b>后端进程必须重启</b>：<br>python tools/stop_all.py → start-platform.bat"
             : esc(e.message || "未知错误")}</p></div>`;
       }
     } finally {
@@ -1080,7 +1091,9 @@
         if (n && S.nodeEls.has(n.id)) placePopover(side, n);
       };
       canvas.addEventListener("scroll", follow, { passive: true });
-      window.addEventListener("resize", follow);
+      if (_resizeHandler) window.removeEventListener("resize", _resizeHandler);
+      _resizeHandler = follow;
+      window.addEventListener("resize", _resizeHandler);
       canvas.addEventListener("click", (ev) => {
         // 点浮卡内部（关闭按钮、发现条目）由它们自己的 handler 处理，别在这里关掉
         if (ev.target.closest && ev.target.closest("#agSide")) return;
@@ -1089,12 +1102,21 @@
         const id = g.dataset.id;
         const n = (S.data && S.data.nodes || []).find((x) => x.id === id);
         // 折叠模式下点资产：就地展开/收起它挂的发现节点（点第二次收起）
+        let collapsing = false;
         if (!S.showFindings && n && n.type === "asset") {
-          if (S.expanded.has(id)) S.expanded.delete(id); else S.expanded.add(id);
+          collapsing = S.expanded.has(id);
+          if (collapsing) S.expanded.delete(id); else S.expanded.add(id);
         }
         // 点节点 → 聚焦它到根域的整条链路（其余淡出）。
         // 但资产节点仍要弹侧栏看发现清单，所以这里只做链路高亮，不关侧栏。
         focusOn(id);
+        // focusOn 会沿着链路把父资产也加进 S.expanded；收起时它会把我们刚
+        // 删掉的那个 id 又塞回去，表现就是「点了两次都收不拢」。这里再删一次。
+        if (collapsing) {
+          S.expanded.delete(id);
+          S.box = layout(S.data);
+          paint();
+        }
         if (n && n.type === "finding") paintSide();  // 发现节点：浮卡显示详情
       });
       canvas.addEventListener("mousemove", (ev) => {

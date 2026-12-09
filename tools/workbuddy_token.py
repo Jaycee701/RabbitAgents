@@ -110,13 +110,26 @@ def find_credentials() -> dict[str, str]:
 
 
 def write_env(creds: dict[str, str]) -> None:
-    """把凭据写进 .env（先清掉旧的 CODEBUDDY_* 行）。"""
+    """把凭据幂等写进 .env（先清掉旧的同名行，重复执行不会堆叠）。
+
+    以前只过滤 `CODEBUDDY_` 前缀，`ACC_PRODUCT_CONFIG_V3=` 每跑一次就多一行，
+    .env 越滚越长；.env 还没创建时还会直接 FileNotFoundError。
+    """
     path = ROOT / ".env"
-    lines = [l for l in path.read_text(encoding="utf-8").splitlines()
-             if not l.startswith("CODEBUDDY_") and "WorkBuddy CLI 凭据" not in l]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    keys = tuple(creds.keys()) + ("CODEBUDDY_AUTH_TOKEN", "ACC_PRODUCT_CONFIG_V3")
+    lines = [
+        line for line in text.splitlines()
+        if not line.startswith("CODEBUDDY_")
+        and not any(line.startswith(f"{k}=") for k in keys)
+        and "WorkBuddy CLI 凭据" not in line
+    ]
     lines += ["# ---- WorkBuddy CLI 凭据（由 tools/workbuddy_token.py 从桌面进程抓取；桌面版退出即失效，重跑一次即可） ----"]
     lines += [f"{k}={v}" for k, v in sorted(creds.items())]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
 
 
 def main() -> int:

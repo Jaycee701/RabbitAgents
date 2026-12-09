@@ -46,6 +46,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
+try:  # 作为包导入（tests）
+    from . import _runtime as _rt
+except ImportError:  # 作为脚本运行（python tools/check_ready.py）
+    try:
+        # 脚本模式下 sys.path[0] 就是 tools/：直接按顶层模块导入，
+        # 不走 `from tools import ...`（可能被 site-packages 的同名包截胡）。
+        import _runtime as _rt  # type: ignore[no-redef]
+    except ImportError:  # 极端情况：没有该模块就退回老口径
+        _rt = None  # type: ignore[assignment]
+
 
 def _clean_env() -> dict:
     """摘掉代理变量（与桥的 clean_env 同理）：本机探测不走系统代理。"""
@@ -97,8 +107,13 @@ def check_workbuddy(timeout: int = 90) -> dict:
     """WorkBuddy CLI：跑一次一次性调用，看是不是 Authentication required。"""
     res: dict = {"channel": "workbuddy", "name": "WorkBuddy CLI", "status": "blocked",
                  "detail": "", "next": ""}
-    if not CB_BIN.is_file():
-        res["detail"] = f"找不到 CLI 入口：{CB_BIN}"
+    cb = CB_BIN
+    if not cb.is_file():
+        # 写死路径只是为了兜底：平台扫到的（含 .env / 包管理器目录）优先。
+        found = _discover_cli("codebuddy")
+        cb = Path(found) if found else cb
+    if not cb.is_file():
+        res["detail"] = f"找不到 CLI 入口：{cb}"
         res["next"] = "确认 WorkBuddy 桌面版安装路径，或用 --cb-bin 指定"
         return res
 
@@ -109,7 +124,7 @@ def check_workbuddy(timeout: int = 90) -> dict:
 
     try:
         proc = subprocess.run(
-            ["node", str(CB_BIN), "-p", "回复两个字：就绪", "--output-format", "json",
+            ["node", str(cb), "-p", "回复两个字：就绪", "--output-format", "json",
              "--tools", "", "--port", "29978"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, env=env, cwd=str(ROOT),
@@ -145,8 +160,12 @@ def check_dsh_desktop(timeout: int = 120) -> dict:
     """dsh 桌面运行时：走 DEEPSEEK_API_KEY，报 QUOTA 说明 key 没余额。"""
     res: dict = {"channel": "dsh", "name": "dsh 桌面运行时（官方 API）", "status": "blocked",
                  "detail": "", "next": ""}
-    if not DSH_EXE.is_file():
-        res["detail"] = f"找不到桌面运行时：{DSH_EXE}"
+    dsh = DSH_EXE
+    if not dsh.is_file():
+        found = _discover_cli("dsh")
+        dsh = Path(found) if found else dsh
+    if not dsh.is_file():
+        res["detail"] = f"找不到桌面运行时：{dsh}"
         res["next"] = "用 --dsh-exe 指定路径"
         return res
 
@@ -178,19 +197,16 @@ def check_dsh_desktop(timeout: int = 120) -> dict:
     for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
         env.pop(k, None)
 
-    try:
-        proc = subprocess.run(
-            [str(DSH_EXE), "--expose-internals", str(DSH_EXE.parent / DSH_CLI_REL),
-             "--profile", "headless", "--json"],
-            input="回复两个字：就绪", capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout, env=env, cwd=str(ROOT),
-        )
-    except subprocess.TimeoutExpired:
+    out, _code = _run_bounded(
+        [str(dsh), "--expose-internals", str(dsh.parent / DSH_CLI_REL),
+         "--profile", "headless", "--json"],
+        timeout, env=env, stdin_text="回复两个字：就绪",
+    )
+    if "未返回，已终止" in out:
         res["detail"] = f"超过 {timeout}s 没返回"
         res["next"] = "手动跑一次看卡在哪"
         return res
 
-    out = (proc.stdout or "") + (proc.stderr or "")
     if "Insufficient Balance" in out or "QUOTA" in out:
         res["detail"] = f"key 没余额（key 来自 {key_src}）"
         res["next"] = "去 https://platform.deepseek.com/top_up 充值，不用改配置"
@@ -253,7 +269,7 @@ def check_agents() -> dict:
     data = api_call("/api/agents")
     if "error" in data:
         res["detail"] = f"查不到 Agent 列表：{data['error'][:120]}"
-        res["next"] = "确认平台已启动（双击 一键开启.bat）"
+        res["next"] = "确认平台已启动（双击 start-launcher.bat，或运行 python run.py）"
         return res
     agents = data.get("agents") or []
     if not agents:
@@ -303,6 +319,59 @@ def check_agents_profile() -> dict:
     return res
 
 
+def _discover_cli(provider: str) -> str:
+    """按平台同一套扫描口径找 CLI（包管理器目录、.env、别名都算）。
+
+    就绪自检以前只认写死的个人路径（E:\\软件\\WorkBuddy、D:\\dsh），换台机器
+    一律「找不到」，而平台侧明明已经扫到了同一个 CLI。这里复用 catalog，
+    谁的结论都不用再猜。
+    """
+    try:
+        from backend import catalog  # 延迟导入：脚本模式也能用
+
+        return str(catalog.scan_provider(provider).get("path") or "")
+    except Exception:  # noqa: BLE001 - 目录不可用就退回写死路径
+        return ""
+
+
+def _run_bounded(argv: list[str], timeout: float, env: dict | None = None,
+                 stdin_text: str | None = None) -> tuple[str, int]:
+    """跑一次 CLI，返回 (合并输出, 退出码)。超时按进程树杀，永不挂死。
+
+    Windows 上 `.cmd` 的孙进程会继承 stdout 管道：只杀外层 cmd 时
+    subprocess.run(timeout=) 会一直等到孙进程退出（实测 180s+）。
+    """
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            env=env or dict(os.environ), cwd=str(ROOT),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}", -1
+    try:
+        out, _ = proc.communicate(input=stdin_text, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if _rt is not None:
+            try:
+                _rt.kill_tree(proc.pid)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            out, _ = proc.communicate(timeout=3)
+        except subprocess.TimeoutExpired:  # pragma: no cover
+            out = ""
+        return (out or "") + f"\n[超过 {timeout}s 未返回，已终止]", -1
+    return out or "", proc.returncode if proc.returncode is not None else -1
+
+
 def check_claude(timeout: int = 120) -> dict:
     """Claude Code headless：一次 -p 调用，看登录态/额度。"""
     res: dict = {"channel": "claude", "name": "Claude Code（claude -p）", "status": "blocked",
@@ -317,7 +386,10 @@ def check_claude(timeout: int = 120) -> dict:
         env.pop(k, None)
     try:
         proc = subprocess.run(
-            ["cmd", "/c", bin_path, "-p", "回复两个字：就绪", "--output-format", "json",
+            # 用 cli_argv 而不是硬编码 ["cmd","/c",...]：非 Windows 上 cmd 不存在，
+            # 而 .cmd shim 直调能避开 cmd 的超时挂死。
+            [*(_rt.cli_argv(bin_path) if _rt else ["cmd", "/c", bin_path]),
+             "-p", "回复两个字：就绪", "--output-format", "json",
              "--allowedTools", "Read,Grep,Glob"],
             stdin=subprocess.DEVNULL,  # 别让 CLI 继承可读 stdin 后等着要输入
             capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -381,7 +453,9 @@ def check_pi(timeout: int = 120) -> dict:
         env.pop(k, None)
     try:
         proc = subprocess.run(
-            ["cmd", "/c", bin_path, "-p", "--mode", "json", "--no-session", "回复两个字：就绪"],
+            # 同 check_claude：cmd /c 只在 Windows 有效，且 .cmd 超时容易挂死。
+            [*(_rt.cli_argv(bin_path) if _rt else ["cmd", "/c", bin_path]),
+             "-p", "--mode", "json", "--no-session", "回复两个字：就绪"],
             stdin=subprocess.DEVNULL,  # 同上：pi -p 遇到可读 stdin 会一直等
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=timeout, env=env, cwd=str(ROOT),
@@ -469,17 +543,29 @@ def _run_bounded(argv: list[str], timeout: int, cwd: Path) -> tuple[str, str, in
     ]
     for t in readers:
         t.start()
+    timed_out = False
     try:
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
-        proc.kill()
+        timed_out = True
+        if os.name == "nt":
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:  # pragma: no cover
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):  # pragma: no cover
             pass
     for t in readers:
         t.join(timeout=3)
-    return "".join(out_buf), "".join(err_buf), proc.returncode or 0
+    rc = -1 if timed_out else (0 if proc.returncode is None else proc.returncode)
+    return "".join(out_buf), "".join(err_buf), rc
 
 
 def _check_headless_cli(channel: str, name: str, bin_name: str, argv: list[str],
@@ -589,13 +675,33 @@ CHECKS = {
 
 
 def main() -> int:
+    global CB_BIN, DSH_EXE, PLATFORM
+
     ap = argparse.ArgumentParser(description="RabbitAgents Agent 就绪自检")
     ap.add_argument("--json", action="store_true", help="输出 JSON")
     ap.add_argument("--only", action="append", choices=list(CHECKS),
-                    help="只查指定项，可重复：--only agents --only affinity")
+                    help="只查指定项，可重复：--only claude --only pi")
+    # 这几个参数以前只在提示文案里出现，argparse 根本没定义 —— 用户照着
+    # 提示加 --cb-bin / --dsh-exe 只会得到 "unrecognized arguments"。
+    ap.add_argument("--cb-bin", default="", help="WorkBuddy CLI 入口路径（默认自动探测）")
+    ap.add_argument("--dsh-exe", default="", help="dsh 桌面运行时 exe 路径（默认自动探测）")
+    ap.add_argument("--platform", default="", help="平台地址（默认读 bridges.json / RABBIT_BASE_URL）")
     args = ap.parse_args()
 
-    names = args.only or list(CHECKS)
+    if args.cb_bin:
+        CB_BIN = Path(args.cb_bin)
+    if args.dsh_exe:
+        DSH_EXE = Path(args.dsh_exe)
+    if args.platform:
+        PLATFORM = args.platform.rstrip("/")
+    elif PLATFORM == "http://127.0.0.1:8000" and _rt is not None:
+        # 没显式给就用统一解析口径：端口改过时不再误报「平台连不上」。
+        PLATFORM = _rt.platform_url()
+
+    # 默认跑「真实渠道 + 花名册」，别名 affinity（指向同一个函数）只在显式
+    # --only 时执行；保留 profile —— 它才是默认要看的那一项。
+    aliases = {"affinity"}
+    names = args.only or [k for k in CHECKS if k not in aliases]
     results = []
     for name in names:
         t0 = time.perf_counter()

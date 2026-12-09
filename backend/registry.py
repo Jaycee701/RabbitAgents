@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any
 
-from . import config, db
+from . import config, db, retry_policy
 from .events import bus
 
 ONLINE_STATES = {"online", "busy"}
@@ -110,11 +110,13 @@ def get_agent(agent_id: str) -> dict | None:
     if not row:
         return None
     agent = _row(row)
+    _sync_pull_status([agent])
     agent["running"] = int(
         (db.q1("SELECT COUNT(*) AS n FROM executions WHERE agent_id=? AND status='Running'", (agent_id,)) or {}).get(
             "n", 0
         )
     )
+    agent["capacity_left"] = max(0, int(agent.get("max_concurrency") or 1) - agent["running"])
     agent["metrics"] = get_metrics(agent_id)
     return agent
 
@@ -151,7 +153,9 @@ def rebuild_metrics() -> dict[str, int]:
             "SUM(CASE WHEN status='Succeeded' THEN 1 ELSE 0 END) ok, "
             "SUM(CASE WHEN status IN ('Failed','Cancelled') THEN 1 ELSE 0 END) bad, "
             "SUM(COALESCE(latency_ms,0)) lat "
-            "FROM executions WHERE agent_id=?", (aid,)) or {}
+            "FROM executions WHERE agent_id=? AND status IN ('Succeeded','Failed','Cancelled')",
+            (aid,),
+        ) or {}
         total = int(agg.get("total") or 0)
         ok = int(agg.get("ok") or 0)
         bad = int(agg.get("bad") or 0)
@@ -184,18 +188,26 @@ def register_agent(
     agent_id: str | None = None,
 ) -> dict:
     agent_id = agent_id or db.new_id("ag")
+    kind = str(kind or "native").strip().lower()
+    status = str(status or "online").strip().lower()
+    if status not in ("online", "offline", "busy"):
+        status = "online"
+    try:
+        conc = max(1, min(64, int(max_concurrency or 2)))
+    except (TypeError, ValueError):
+        conc = 2
     db.x(
         "INSERT INTO agents(id, name, kind, endpoint, capabilities, tools, status, max_concurrency, "
         "registered_at, last_health_at, meta) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
         (
             agent_id,
-            name,
+            str(name or "").strip()[:60],
             kind,
-            endpoint,
+            str(endpoint or "").strip()[:300],
             db.jdumps(capabilities or []),
             db.jdumps(tools or []),
             status,
-            int(max_concurrency),
+            conc,
             db.now(),
             db.now() if status == "online" else None,
             db.jdumps(meta or {}),
@@ -492,6 +504,12 @@ def candidates(task: dict, exclude: list[str] | None = None) -> list[dict]:
         if agent["status"] not in ONLINE_STATES:
             out.append({"agent": agent, "score": 0.0, "parts": {}, "rejected": f"状态 {agent['status']}"})
             continue
+        # 端点已被熔断（连续失败达阈值）就先别往里塞新任务：
+        # 重试策略里的 circuit_open 以前没人调用，等于白记了一遍失败。
+        if retry_policy.circuit_open(str(agent.get("endpoint") or "")):
+            out.append({"agent": agent, "score": 0.0, "parts": {},
+                        "rejected": "端点熔断中，冷却后再试"})
+            continue
         # 拉取型只能自己 claim，平台没有可推地址。
         if (agent.get("kind") or "").lower() == "remote":
             out.append({"agent": agent, "score": 0.0, "parts": {},
@@ -605,9 +623,18 @@ def is_meta_task(task: dict) -> bool:
 
 
 def get_master() -> dict | None:
-    """当前主 Agent。没有则返回 None。"""
+    """当前主 Agent。没有则返回 None。
+
+    拉取型主 Agent 的 online 只是「agents 表里的旧值」：它靠 workers.last_heartbeat
+    续命。这里同步一次，否则桥已经死了，界面仍会把一个离线主 Agent 当作可用，
+    规划任务被派过去后只能等超时。
+    """
     row = db.q1("SELECT * FROM agents WHERE role='master' LIMIT 1")
-    return _row(row) if row else None
+    if not row:
+        return None
+    agent = _row(row)
+    _sync_pull_status([agent])
+    return agent
 
 
 def set_master(agent_id: str) -> tuple[bool, str, dict | None]:

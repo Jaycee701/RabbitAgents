@@ -77,6 +77,28 @@ def _redact_settings(body: dict | None) -> dict:
     return out
 
 
+# 本机回环对端：单机模式下不验令牌，所以「高危本地操作」只能用来源地址限。
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost"})
+
+
+def _allow_remote_admin(ctx) -> bool:
+    """当前请求能否执行「高危本地操作」（起进程 / 读密钥 / 装桥）。
+
+    默认只允许本机回环：一旦用 `--host 0.0.0.0` 对外提供服务，设置页的
+    「查看密钥」与「接入 stdio MCP / 探测 CLI」就等于把本机的进程启动与密钥
+    读取暴露给同网段任何人 —— 单机模式没有令牌门禁，这条是唯一的闸。
+    确实需要远程管理时，显式设 RABBIT_ALLOW_REMOTE_ADMIN=1。
+    """
+    if os.environ.get("RABBIT_ALLOW_REMOTE_ADMIN", "").strip() == "1":
+        return True
+    addr = getattr(getattr(ctx, "handler", None), "client_address", None) or ("127.0.0.1",)
+    try:
+        peer = str(addr[0] or "").strip().lower()
+    except (TypeError, IndexError):
+        peer = ""
+    return peer in _LOOPBACK_PEERS
+
+
 def route(method: str, pattern: str):
     def wrapper(fn):
         ROUTES.append((method, re.compile("^" + pattern + "$"), fn.__name__))
@@ -249,17 +271,18 @@ def _purge_project(pid: str) -> None:
     # 实测（2026-11-25）：删一个只含 1 finding / 1 event 的项目，
     # API 返回 200、projects 行消失，这两张表却各留下 1 条（events 还被删除动作
     # 自己又写了一条，共 2 条）。删除操作本身的审计走 audit 表，不依赖 events。
-    for table in ("task_edges", "executions", "tasks", "reports", "approvals",
-                  "plan_versions", "traffic_log", "findings", "events"):
-        if table == "task_edges":
-            db.x("DELETE FROM task_edges WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)", (pid,))
-        else:
-            # traffic_log 也要清：它存的是请求/响应报文，项目删了还留着
-            # 就是「谁都查不到、也永远清不掉」的孤儿数据（含目标与回包）。
-            db.x(f"DELETE FROM {table} WHERE project_id=?", (pid,))
-    db.x("DELETE FROM memories WHERE project_id=?", (pid,))
-    _purge_project_assets(pid)
-    db.x("DELETE FROM projects WHERE id=?", (pid,))
+    with db.tx():
+        for table in ("task_edges", "executions", "tasks", "reports", "approvals",
+                      "plan_versions", "traffic_log", "verdict_log", "findings", "payloads", "events"):
+            if table == "task_edges":
+                db.x("DELETE FROM task_edges WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)", (pid,))
+            else:
+                # traffic_log / verdict_log / payloads 也要清：避免孤儿敏感数据残留
+                db.x(f"DELETE FROM {table} WHERE project_id=?", (pid,))
+        db.x("DELETE FROM memories WHERE project_id=?", (pid,))
+        db.x("DELETE FROM settings WHERE key IN (?, ?)", (f"loop.round:{pid}", f"loop.done:{pid}"))
+        _purge_project_assets(pid)
+        db.x("DELETE FROM projects WHERE id=?", (pid,))
     # 上面删掉了 executions，agent_metrics 是只增累加器不会回滚。
     # 不重算的话界面成功率会保留已删执行的假数据，路由排序也跟着错。
     from . import registry
@@ -398,13 +421,18 @@ def api_project(ctx, pid):
     # 两列 —— 以前扫两遍（latency 一遍、steps 一遍），大项目白付一倍 IO（2026-12-02 优化）。
     last_latency: dict[str, int] = {}
     rounds: dict[str, int] = {}
-    for row in db.q("SELECT task_id, latency_ms, steps FROM executions WHERE project_id=? ORDER BY started_at", (pid,)):
+    # 轮次只数括号个数，不把 steps 文本拉回 Python 再 json.loads：
+    # steps 是每条几百 KB 的大字段，以前整表反序列化只为得一个长度。
+    for row in db.q(
+        "SELECT task_id, latency_ms, "
+        "CASE WHEN steps IS NULL OR steps='' THEN 0 "
+        "     WHEN json_valid(steps) THEN json_array_length(steps) "
+        "     ELSE 0 END AS step_count "
+        "FROM executions WHERE project_id=? ORDER BY started_at",
+        (pid,),
+    ):
         last_latency[row["task_id"]] = row["latency_ms"] or 0
-        try:
-            n = len(db.jloads(row["steps"], []) or [])
-        except Exception:  # noqa: BLE001
-            n = 0
-        rounds[str(row["task_id"])] = n
+        rounds[str(row["task_id"])] = int(row.get("step_count") or 0)
     for task in project["tasks"]:
         task["latency_ms"] = last_latency.get(task["id"], 0)
         task["rounds"] = rounds.get(task["id"], 0)
@@ -511,6 +539,8 @@ def api_delete_project(ctx, pid):
     row = db.q1("SELECT id, name, status FROM projects WHERE id=?", (pid,))
     if not row:
         return ctx.error("会话不存在", 404)
+    if row["status"] in ("Planning", "Running", "Reviewing"):
+        engine.orchestrator.cancel_project(pid, reason="删除会话前自动停止运行中的任务", actor="operator")
     _purge_project(pid)
     db.audit("operator", "project.delete", pid, {"name": row["name"], "status": row["status"]})
     # 项目行已被 _purge_project 删除：删除事件必须挂全局（project_id=None），
@@ -762,14 +792,21 @@ def api_project_trigger(ctx, pid):
     """
     from . import webhook
 
-    token = ""
-    for k, v in (getattr(ctx.handler, "headers", {}) or {}).items():
-        if str(k).lower() in ("x-webhook-token", "authorization"):
-            token = str(v).strip()
-            if token.lower().startswith("bearer "):
-                token = token[7:].strip()
+    headers = getattr(ctx.handler, "headers", {}) or {}
+    verified = False
+    for hdr_name in ("x-webhook-token", "authorization"):
+        for k, v in headers.items():
+            if str(k).lower() != hdr_name:
+                continue
+            cand = str(v).strip()
+            if cand.lower().startswith("bearer "):
+                cand = cand[7:].strip()
+            if webhook.verify(cand):
+                verified = True
+                break
+        if verified:
             break
-    if not webhook.verify(token):
+    if not verified:
         # 统一 401，不暴露"未配置"与"token 错"的区别
         return ctx.error("unauthorized", 401)
     if not db.q1("SELECT 1 AS ok FROM projects WHERE id=?", (pid,)):
@@ -1356,7 +1393,10 @@ def api_register_agent(ctx):
     provider = str(body.get("provider") or "").strip().lower()
     accept = str(body.get("accept") or "read,write,exec").strip()
     strengths = str(body.get("strengths") or "").strip()
-    meta = dict(body.get("meta") or {})
+    raw_meta = body.get("meta")
+    if raw_meta is not None and not isinstance(raw_meta, dict):
+        return ctx.error("meta 必须是对象", 400)
+    meta = dict(raw_meta or {})
     if kind == "remote":
         # 三处都可能带 provider：body.provider / endpoint=cli:// / meta.provider。
         # 谁有值用谁，绝不能拿空值盖掉别处显式传的 —— 旧数据就是只有 meta，
@@ -1443,7 +1483,8 @@ def _agent_provider(row: dict) -> str:
 def api_update_agent(ctx, aid):
     old = registry.get_agent(aid)
     try:
-        agent = registry.update_agent(aid, **ctx.body)
+        fields = {k: v for k, v in (ctx.body or {}).items() if k != "agent_id"}
+        agent = registry.update_agent(aid, **fields)
     except ValueError as exc:
         return ctx.error(str(exc), 400)
     if not agent:
@@ -1961,6 +2002,8 @@ def api_agent_catalog_add(ctx):
 @route("POST", r"/api/agent-catalog/restart")
 def api_agent_catalog_restart(ctx):
     """按 bridges.json 重启全部终端桥（固定脚本 + 固定参数，无用户输入进 argv）。"""
+    if not _allow_remote_admin(ctx):
+        return ctx.error("非本机回环连接不允许重启终端桥", 403)
     try:
         return catalog.restart_bridges(force=bool(ctx.body.get("force")))
     except ValueError as exc:
@@ -1983,7 +2026,16 @@ def api_agent_catalog_generic(ctx):
     只写配置，不起进程；重启桥才生效（与本文件其它写接口口径一致）。
     """
     try:
-        return catalog.add_generic(str(ctx.body.get("id") or "").strip(), ctx.body)
+        # 目录外的自定义 CLI：id 为空或以 custom- 开头（且不在目录里）→ 走 add_custom_generic，
+        # 由可执行文件名生成 custom-<名>。以前这里直接报「目录里没有这个 Agent」，
+        # 网页端因此接不了任意本地 CLI（启动器那边已经能接，口径分裂）。
+        entry_id = str(ctx.body.get("id") or "").strip()
+        if not entry_id or entry_id.startswith(catalog.CUSTOM_PREFIX):
+            return catalog.add_custom_generic(
+                str(ctx.body.get("bin") or "").strip(), ctx.body,
+                name=str(ctx.body.get("name") or "").strip(),
+            )
+        return catalog.add_generic(entry_id, ctx.body)
     except ValueError as exc:
         return ctx.error(str(exc), 400)
 
@@ -1999,6 +2051,10 @@ def api_agent_catalog_probe(ctx):
     bin_path = str(ctx.body.get("bin") or "").strip()
     if not bin_path:
         return ctx.error("bin 不能为空", 400)
+    # 探测会真的把用户给的任意可执行文件跑起来（--help + 一句提示词）：
+    # 非回环对端不得远程触发。
+    if not _allow_remote_admin(ctx):
+        return ctx.error("非本机回环连接不允许探测本地 CLI", 403)
     try:
         from tools import probe_protocol
     except ImportError as exc:
@@ -2057,7 +2113,7 @@ def api_execution_trace(ctx, execution_id):
 @route("GET", r"/api/pricing")
 def api_pricing(ctx):
     """按 DeepSeek 官方价目表重算的人民币成本（峰谷 + 缓存未命中口径）。"""
-    pid = str(ctx.query.get("project_id") or "").strip()
+    pid = str((ctx.query.get("project_id") or [""])[0] or "").strip()
     return pricing.total_cny(pid or None)
 
 
@@ -2133,13 +2189,29 @@ def api_mcp_add(ctx):
     command = str(ctx.body.get("command") or "").strip()
     args = ctx.body.get("args") or []
     if isinstance(args, str):
-        args = [a.strip() for a in re.split(r"[\n;]", args) if a.strip()]
+        # 三种写法都要认：换行/分号是列表式输入，空格是命令行式输入。
+        # 以前只按 [\n;] 切，用户在界面上填 `--root D:/data` 会变成一个
+        # 带空格的畸形参数，stdio MCP 起不来还看不出原因。
+        args = ([a.strip() for a in re.split(r"[\n;]", args) if a.strip()]
+                if ("\n" in args or ";" in args)
+                else catalog._split_args(args))
     transport = str(ctx.body.get("transport") or "").strip()
+    headers = ctx.body.get("headers")
+    env = ctx.body.get("env")
+    if headers is not None and not isinstance(headers, dict):
+        return ctx.error("headers 必须是对象", 400)
+    if env is not None and not isinstance(env, dict):
+        return ctx.error("env 必须是对象", 400)
     if not name or not (url or command):
         return ctx.error("name 必填，且 url（HTTP）与 command（stdio）至少给一个", 400)
+    # stdio 会起本地子进程：非回环对端不得远程让本机执行任意命令。
+    stdio_like = bool(command) and str(transport or "").strip().lower() != "http"
+    if stdio_like and not _allow_remote_admin(ctx):
+        return ctx.error("非本机回环连接不允许登记 stdio MCP（会起本地进程）；"
+                        "设置 RABBIT_ALLOW_REMOTE_ADMIN=1 可显式放行", 403)
     try:
-        server = mcp.add_server(name, url, ctx.body.get("headers") or {},
-                                command=command, args=args, transport=transport)
+        server = mcp.add_server(name, url, headers or {},
+                                command=command, args=args, transport=transport, env=env or {})
     except mcp.McpError as exc:
         return ctx.error(str(exc), 400)
     server = mcp.refresh(server["id"])  # 登记完立刻发现工具，失败也会记录原因
@@ -2436,6 +2508,8 @@ def api_reveal_secret(ctx):
     key = str(ctx.body.get("key") or "").strip()
     if key not in SECRET_KEYS:
         return ctx.error("该配置项不支持查看", 400)
+    if not _allow_remote_admin(ctx):
+        return ctx.error("非本机回环连接不允许查看密钥（设置 RABBIT_ALLOW_REMOTE_ADMIN=1 可显式放行）", 403)
     value = db.get_setting(key, "") or ""
     db.audit("operator", "settings.reveal", key, {"configured": bool(value)})
     # 刻意不发 SSE：查看只是一个读动作，推事件会让设置页整块重绘、把输入框重置掉
@@ -2456,9 +2530,9 @@ def api_update_settings(ctx):
              "runtime.", "roe.", "mcp.", "loop.")
         ):
             # 前端拿到的密钥是掩码，原样提交回来等于把它覆盖成 "abc……wxyz"
-            if key in SECRET_KEYS and str(value).strip() == mask_secret(db.get_setting(key, "")):
+            if key in SECRET_KEYS and str(value or "").strip() == mask_secret(db.get_setting(key, "")):
                 continue
-            text = str(value)
+            text = "" if value is None else str(value)
             if key == "roe.default_template":
                 # 和 projects.roe 的 PUT 上限保持一致，别让一段超长文本进上下文
                 text = text[:20000]
@@ -2561,6 +2635,10 @@ class ApiHandler(BaseHTTPRequestHandler):
     server_version = "RabbitAgents"
     sys_version = ""
     protocol_version = "HTTP/1.1"
+    # keep-alive 下空转连接会一直占着一个线程（ThreadingHTTPServer 一线程一连接）。
+    # 30s 内没新请求就断开：浏览器会自己重连，服务端不会积出几十条死线程。
+    # SSE 是例外 —— stream_events 里会把 socket 超时改回 None。
+    timeout = 30
 
     def version_string(self) -> str:
         return self.server_version
@@ -2568,6 +2646,17 @@ class ApiHandler(BaseHTTPRequestHandler):
     # ---- 基础设施 ----
     def log_message(self, fmt, *args):  # 静默访问日志
         return
+
+    def finish(self) -> None:
+        """请求线程收尾：先把线程局部的 SQLite 连接关掉再退出。
+
+    以前只靠 atexit 扫，进程内新建的每条请求线程都会把连接拖到退出时才关；
+    keep-alive 加上超时断开后，线程数会明显变多，句柄跟着涨。
+    """
+        try:
+            super().finish()
+        finally:
+            db.close_thread_conn()
 
     def _common_headers(self) -> None:
         """所有响应统一的硬化头。SSE / 静态资源 / JSON 都走这里，避免漏一处。"""
@@ -2688,10 +2777,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             length = int(raw_len) if raw_len else 0
         except ValueError:
             raise BadRequest("Content-Length 必须是整数")
-        if length <= 0:
-            if raw_len:
-                return
+        if length < 0:
+            raise BadRequest("Content-Length 不能为负数")
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
             self._read_chunked()
+            return
+        if length == 0:
             return
         if length > MAX_BODY:
             raise BadRequest(f"请求体超过上限（{MAX_BODY} 字节）")
@@ -2744,10 +2835,14 @@ class ApiHandler(BaseHTTPRequestHandler):
         if config.HOST not in ("127.0.0.1", "localhost", "::1"):
             return
         host = (self.headers.get("Host") or "").strip()
-        if host:
+        if not host:
+            raise Forbidden("缺少 Host 头：只接受本机回环地址访问")
+        try:
             hostname = urlsplit("//" + host).hostname or ""
-            if hostname not in ("127.0.0.1", "localhost", "::1"):
-                raise Forbidden("Host 不被允许：只接受本机回环地址访问")
+        except ValueError:
+            raise Forbidden("Host 头格式非法")
+        if hostname not in ("127.0.0.1", "localhost", "::1"):
+            raise Forbidden("Host 不被允许：只接受本机回环地址访问")
         origin = (self.headers.get("Origin") or "").strip()
         if origin and origin not in self._local_origins():
             raise Forbidden("跨站请求被拒绝：Origin 不在本机白名单内")
@@ -2765,7 +2860,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         try:
             self._guard_source(method)
         except BadRequest as exc:
+            self.close_connection = True
             self.send_json({"error": str(exc)}, exc.status)
+            self._drain_body()
             return
 
         parsed = urlparse(self.path)
@@ -2868,6 +2965,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     def stream_events(self, query: dict) -> None:
         queue = None
         try:
+            # SSE 是长连接：不要被 ApiHandler.timeout=30 掐断。
+            try:
+                self.connection.settimeout(None)
+            except OSError:
+                pass
             project_id = (query.get("project_id") or [None])[0]
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -2888,21 +2990,29 @@ class ApiHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
 
             def ping() -> None:
-                # 心跳块的长度必须等于数据长度："5\r\n: ping\r\n\r\n" 声明 5 字节、
-                # 实际 8 字节，浏览器会判 ERR_INVALID_CHUNKED_ENCODING 并每 15s 重连。
-                chunk = b": ping\r\n"
+                # 必须是一条**命名事件**：以前写注释块 `: ping`，那对 EventSource
+                # 根本不是事件，前端永远收不到心跳 → StreamState.lastEventAt
+                # 一直是旧值，20s 后被判成「SSE 断了」，又开回轮询。
+                # 块长度必须等于数据长度（声明错会让浏览器判
+                # ERR_INVALID_CHUNKED_ENCODING 并每 15s 重连）。
+                chunk = b"event: ping\ndata: {}\n\n"
                 self.wfile.write(f"{len(chunk):X}\r\n".encode("ascii") + chunk + b"\r\n")
                 self.wfile.flush()
 
             queue = bus.subscribe()
             # 先订阅再回放历史，历史与实时之间不会丢事件；但两边可能重叠，
             # 用 last_id 去重，避免前端把同一条事件渲染两次。
+            # 断线续传锚点：浏览器 EventSource 自动重连会带 Last-Event-ID；
+            # 但代码里 `es.close()` 后再 `new EventSource()` 不会带这个头 ——
+            # 前端另外把最后看到的 id 放在 ?after_id 里传回来。
+            raw_last = (self.headers.get("Last-Event-ID") or "").strip()
+            if not raw_last:
+                raw_last = str((query.get("after_id") or [""])[0] or "").strip()
             try:
-                after_id = int((self.headers.get("Last-Event-ID") or "0").strip() or 0)
+                after_id = int(raw_last or 0)
             except ValueError:
                 after_id = 0
-            raw_last = (self.headers.get("Last-Event-ID") or "").strip()
-            if raw_last:
+            if raw_last and after_id > 0:
                 # 断线重连：**把所有缺口补齐**，不能只补固定条数 —— 早期这里写
                 # recent(30)，断线期间产生 50 条时最早 20 条被静默丢弃，前端时间线
                 # 出现看不见的空洞。replay() 会分页追平；触顶则显式告知被截断。
@@ -2973,7 +3083,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 class RabbitServer(ThreadingHTTPServer):
     daemon_threads = True
     # Windows 的 SO_REUSEADDR 语义接近 SO_REUSEPORT：允许多个进程同时 LISTEN
-    # 同一个 8000。反复双击「一键开启」会起出好几个平台实例，请求随机落到
+    # 同一个 8000。反复双击启动器会起出好几个平台实例，请求随机落到
     # 旧进程上（表现为「代码明明改了、接口还是 404」），而且多份调度器共用
     # 一个 SQLite，任务可能被重复派发。关掉它，第二个实例 bind 直接抛
     # WSAEADDRINUSE，run.py 捕获 OSError 后给出「端口被占用」的明确提示。

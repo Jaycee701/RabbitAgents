@@ -43,8 +43,10 @@ from pathlib import Path
 
 try:  # 作为包导入（tests: from tools import start_bridges）
     from . import generic_provider
+    from . import _runtime as _rt
 except ImportError:  # 作为脚本运行（python tools/start_bridges.py）
     import generic_provider  # type: ignore[no-redef]
+    import _runtime as _rt  # type: ignore[no-redef]
 
 # Windows 控制台默认 GBK：中文提示能打，但 ✓ 这类符号会直接抛
 # UnicodeEncodeError —— 而它在「启动第 N 个桥」的循环里，一崩就把
@@ -120,6 +122,14 @@ FIELD_FLAGS = {
     "generic_id": "--generic-id",
     "session_mode": "--session-mode",
     "idle_timeout": "--idle-timeout",
+    # 以下是预检认识、但以前没传给桥的字段 —— 用户在 bridges.json 里配了
+    # dsh_exe / codex_model 也白配，因为 build_command 根本不带这些参数。
+    "dsh_exe": "--dsh-exe",
+    "dsh_mode": "--dsh-mode",
+    "dsh_cli_js": "--dsh-cli-js",
+    "dsh_json": "--dsh-json",
+    "dsh_permission": "--dsh-permission",
+    "max_turns": "--max-turns",
 }
 BOOL_FLAGS = {"pi_no_session": "--pi-no-session", "claude_ask": "--claude-ask"}
 
@@ -254,7 +264,7 @@ def sync_removed_terms(bridges: list["Bridge"]) -> list[str]:
     return removed
 
 
-def build_command(term: dict, python: str, timeout: int) -> list[str]:
+def build_command(term: dict, python: str, timeout: int, platform: str = "") -> list[str]:
     provider = str(term.get("provider") or "").strip()
     if not provider:
         raise ValueError(f"终端 {term.get('id')} 缺 provider")
@@ -263,6 +273,10 @@ def build_command(term: dict, python: str, timeout: int) -> list[str]:
            "--name", str(term.get("name") or ""),
            "--concurrency", str(int(term.get("concurrency") or 1)),
            "--timeout", str(timeout)]
+    # 平台地址必须传给桥：监听端口改过（--port 8123）时，以前桥仍向 8000 回报，
+    # 表现为「平台在跑、终端却一直离线」。
+    if str(platform or "").strip():
+        cmd += ["--base", str(platform).strip().rstrip("/")]
     for key, flag in FIELD_FLAGS.items():
         value = term.get(key)
         if value not in (None, ""):
@@ -322,10 +336,16 @@ def preflight(cfg: dict, terms: list[dict], platform: str) -> list[dict]:
 
     # 平台可达
     code, body = _http(f"{platform}/api/health")
-    ok_platform = code == 200 and '"ok": true' in body.replace(" ", " ")
+    ok_platform = False
+    if code == 200:
+        try:
+            ok_platform = bool(json.loads(body).get("ok"))
+        except (ValueError, AttributeError):
+            # 老口径兜底：紧凑/带空格的 JSON 都能认，别因为格式差异误判没起
+            ok_platform = '"ok":true' in body.replace(" ", "").lower()
     rows.append({"ok": ok_platform, "label": "平台",
                  "detail": platform if ok_platform else f"连不上（{code or body[:40]}）",
-                 "hint": "" if ok_platform else "先启动平台：双击 一键开启.bat（或 python run.py）"})
+                 "hint": "" if ok_platform else "先启动平台：双击 RabbitAgents启动器.exe（或 python run.py）"})
 
     # 每个终端的 CLI 是否装了
     for term in terms:
@@ -479,6 +499,11 @@ class Bridge:
         结果桥被杀了却不重启（用户看到的是「终端莫名变离线，重启启动器才恢复」）。
         """
         if self.alive:
+            # 稳定跑过 5 分钟就把退避计数清零：否则一个跑了几小时的桥偶发崩一次，
+            # 下次重启仍按「第 5 次」的 60s 退避，像是永远在崩溃循环里。
+            if (self.restarts and not self._death_noted
+                    and (time.time() - float(getattr(self, "started_at", 0) or 0)) >= 300):
+                self.restarts = 0
             return None
         if self.proc is None:
             # 还没起过（首轮或手动重置后）
@@ -505,10 +530,31 @@ class Bridge:
 
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
+            # 先 taskkill /T 收掉整棵进程树：npm shim 下真正干活的是 node 子进程，
+            # 只 terminate 外层 cmd 会把它留成孤儿，继续占着 Worker 名额。
+            # 单独包一层：taskkill 不在 / 被安全软件拦时，仍要走到下面的
+            # terminate/kill 兜底，不能因为一条命令失败就放弃停止。
+            pid = getattr(self.proc, "pid", None)
+            if os.name == "nt" and pid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             try:
-                self.proc.terminate()
+                if self.proc.poll() is None:
+                    self.proc.terminate()
+                    wait = getattr(self.proc, "wait", None)
+                    if callable(wait):
+                        wait(timeout=3)
             except Exception:  # noqa: BLE001
-                pass
+                try:
+                    if self.proc.poll() is None:
+                        self.proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
         if getattr(self, "log", None):
             try:
                 self.log.close()
@@ -553,7 +599,9 @@ def render(cfg_platform: str, bridges: list[Bridge], platform_ok: bool,
 
 
 def run_supervised(cfg: dict, bridges: list[Bridge], args) -> int:
-    platform = str(cfg.get("platform") or "http://127.0.0.1:8000")
+    # 与 main() 同一个解析口径：--platform > bridges.json > RABBIT_BASE_URL > 默认。
+    platform = str(_rt.platform_url(getattr(args, "platform", ""), BRIDGES)
+                   or cfg.get("platform") or "http://127.0.0.1:8000")
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
     for b in bridges:
         b.start(env)
@@ -569,7 +617,10 @@ def run_supervised(cfg: dict, bridges: list[Bridge], args) -> int:
         while True:
             sync_removed_terms(bridges)
             for b in bridges:
-                b.check(env)
+                if b.check(env):
+                    # 重启/重建后的 PID 与列表要同步落盘，否则 stop_all 拿着旧
+                    # pid 文件去杀，会留下一批仍在领任务的孤儿桥。
+                    _write_pidfile(bridges)
             now = time.time()
             if now - last_platform_check > 10:
                 code, _ = _http(f"{platform}/api/health", timeout=3)
@@ -581,9 +632,21 @@ def run_supervised(cfg: dict, bridges: list[Bridge], args) -> int:
             if sys.stdout.isatty():
                 render(platform, bridges, platform_ok, workers)
             if _key_pressed():
-                key = sys.stdin.read(1).lower()
+                if os.name == "nt":
+                    import msvcrt
+
+                    # msvcrt.kbhit() 只探测有没有键；真正读键必须用 getwch()。
+                    # 用 sys.stdin.read(1) 会阻塞到回车，整个看护循环（健康检查、
+                    # 崩溃重启、界面刷新）都跟着卡死。
+                    key = msvcrt.getwch().lower()
+                else:
+                    key = sys.stdin.read(1).lower()
                 if key == "q":
                     break
+                if key == "s":
+                    # 立即刷新：以前这个键写在帮助里却没实现，按下去毫无反应。
+                    last_platform_check = 0.0
+                    continue
                 if key == "r":
                     for b in bridges:
                         b.stop()
@@ -591,6 +654,7 @@ def run_supervised(cfg: dict, bridges: list[Bridge], args) -> int:
                         b.restarts = 0
                         b.next_start = 0.0
                         b.start(env)
+                    _write_pidfile(bridges)
                     print(c("  已重启全部桥", GREEN))
             time.sleep(1.0)
     except KeyboardInterrupt:
@@ -605,7 +669,11 @@ def run_supervised(cfg: dict, bridges: list[Bridge], args) -> int:
 
 
 def _pid_alive(pid: int) -> bool:
-    """PID 是否存活（tasklist 精确查这一个 PID）。"""
+    """PID 是否存活（跨平台；Windows 不再 shell 到 tasklist 等几秒）。"""
+    try:
+        return _rt.pid_alive(pid)
+    except Exception:  # noqa: BLE001 - 极端环境下退回 tasklist
+        pass
     try:
         out = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
@@ -683,7 +751,10 @@ def run_headless(cfg: dict, bridges: list[Bridge], args) -> int:
         while True:
             sync_removed_terms(bridges)
             for b in bridges:
-                b.check(env)
+                if b.check(env):
+                    # 重启/重建后的 PID 与列表要同步落盘，否则 stop_all 拿着旧
+                    # pid 文件去杀，会留下一批仍在领任务的孤儿桥。
+                    _write_pidfile(bridges)
             time.sleep(2.0)
     except KeyboardInterrupt:
         pass
@@ -708,7 +779,7 @@ def main() -> int:
     args = ap.parse_args()
 
     cfg = load_config()
-    platform = args.platform or str(cfg.get("platform") or "http://127.0.0.1:8000")
+    platform = str(_rt.platform_url(args.platform, BRIDGES) or "http://127.0.0.1:8000")
     only = {x.strip() for x in args.only.split(",") if x.strip()}
     terms = dedupe_terms(cfg.get("terminals") or [], only)
     if not terms:
@@ -735,7 +806,7 @@ def main() -> int:
 
     if args.dry_run:
         for term in terms:
-            cmd = build_command(term, sys.executable, args.timeout)
+            cmd = build_command(term, sys.executable, args.timeout, platform=platform)
             print(f"\n  [{term.get('id')}] {term.get('provider')}")
             print("    " + " ".join(part if len(part) < 90 else part[:90] + "…" for part in cmd))
         print()
@@ -766,7 +837,7 @@ def main() -> int:
     bridges: list[Bridge] = []
     for term in terms:
         try:
-            cmd = build_command(term, sys.executable, args.timeout)
+            cmd = build_command(term, sys.executable, args.timeout, platform=platform)
         except ValueError as exc:
             print(f"  {c('[x]', RED)} {term.get('id')}: {exc}")
             continue

@@ -115,6 +115,7 @@ def collect_findings(project_id: str) -> list[dict]:
                 "detail": fd.get("detail") or "",
                 "target": fd.get("target") or "",
                 "endpoint": fd.get("endpoint") or "",
+                "location": fd.get("endpoint") or fd.get("target") or "",
                 "status": fd.get("status") or "open",
                 "evidence": fd.get("evidence") or {},
                 # 台账里只存 task_id，界面上要显示人能读懂的任务标题
@@ -130,7 +131,16 @@ def collect_findings(project_id: str) -> list[dict]:
                     item["evidence_detail"] = {
                         "request": ev.get("request"), "response": ev.get("response"),
                     }
-            if fd.get("unverified"):
+                elif isinstance(ev.get("raw"), list) and ev["raw"]:
+                    first_raw = next((x for x in ev["raw"] if isinstance(x, dict)), None)
+                    if first_raw:
+                        item["evidence_detail"] = first_raw
+                    item["evidence"] = ev["raw"]
+            if fd.get("unverified") or (
+                item["severity"] in ("critical", "high")
+                and item["status"] in ("open", "verifying")
+                and not (isinstance(ev, dict) and (ev.get("request") or ev.get("response") or ev.get("raw")))
+            ):
                 item["unverified"] = True
             out.append(item)
         return out

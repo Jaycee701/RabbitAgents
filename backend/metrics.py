@@ -108,6 +108,13 @@ def quality(project_id: str = "") -> dict:
     billed_tasks = int(_num(u, "n_tasks"))
     cost_per_task = round(cost_usd / billed_tasks, 6) if billed_tasks else 0.0
 
+    hist_map = {
+        str(h.get("agent_id") or ""): round(_num(h, "sr"), 4)
+        for h in _rows(
+            "SELECT agent_id, CASE WHEN total > 0 THEN CAST(success AS REAL) / total ELSE 0.0 END AS sr "
+            "FROM agent_metrics"
+        )
+    }
     routing = []
     for r in _rows(
         f"SELECT agent_id, COUNT(*) AS n, "
@@ -118,13 +125,12 @@ def quality(project_id: str = "") -> dict:
         n = int(_num(r, "n"))
         ok = int(_num(r, "ok"))
         aid = str(r.get("agent_id") or "")
-        hist = _rows("SELECT success_rate FROM agent_metrics WHERE agent_id=?", (aid,))
         routing.append({
             "agent_id": aid,
             "executions": n,
             "succeeded": ok,
             "success_rate": round(ok / n, 4) if n else 0.0,
-            "historic_success_rate": _num(hist[0] if hist else None, "success_rate"),
+            "historic_success_rate": hist_map.get(aid, 0.0),
         })
 
     # 截断率：只回看最近一批执行，逐条解析 meta。

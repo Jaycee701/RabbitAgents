@@ -94,7 +94,7 @@ MESSAGES = {
     "start-bridges-title": "终端桥接管中：dsh / WorkBuddy / Claude Code / pi",
     "start-bridges-keys": "本窗口按键：r = 重启全部桥   q = 退出（停掉全部桥）。",
     "start-both-hint": "关掉平台窗口 = 停平台；在本窗口按 q = 停全部桥。"
-                       "分窗口启动用：一键开启.bat --platform-only / --bridges-only。",
+                       "分窗口启动用：start-platform.bat（只起平台）/ python tools/start_bridges.py（只起桥）。",
 }
 
 

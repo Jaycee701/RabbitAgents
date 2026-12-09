@@ -2,10 +2,10 @@
 
 ```
 RabbitAgents/
-├── run.py                    # 启动入口
-├── 一键开启.bat              # 一键启动（带窗口）：平台（探活/新窗口拉起）+ 终端桥
-├── 一键开启（无cmd黑框）.vbs # 一键启动（全隐藏）：pythonw 平台 + headless 桥
-├── 一键关闭.bat              # 一键全停：按 PID 文件/端口定向停止平台与桥
+├── RabbitAgents启动器.exe   # 图形化启动中心（双击即用）：平台 + 终端桥 + Agent 扫描
+├── start-launcher.bat        # 源码模式启动器（需要 Python + PyQt5，无 exe 时用这个）
+├── start-platform.bat        # 只起平台（Web 控制台，不需要 PyQt5）
+├── run.py                    # 平台入口：python run.py（--port / --no-browser）
 ├── check-ready.bat           # Agent 就绪自检（登录完跑这个）
 ├── .env.example              # 环境变量样例
 ├── backend/

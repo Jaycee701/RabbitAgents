@@ -17,6 +17,28 @@ def _age_seconds(ts: str) -> float:
         return 0.0
 
 
+_OFFLINE_CACHE: dict[str, bool] = {}
+
+
+def _worker_offline(worker_id: str) -> bool:
+    """这个 Worker 是否已被判定离线（心跳超时）。
+
+    一次 tick 里可能有很多执行记录属于同一个 Worker，这里做一层小缓存，
+    避免每条执行都查一次库。缓存只在单次 ``check_timeouts()`` 调用内有效。
+    """
+    if not worker_id:
+        return False
+    if worker_id in _OFFLINE_CACHE:
+        return _OFFLINE_CACHE[worker_id]
+    row = db.q1(
+        "SELECT status FROM workers WHERE id=?",
+        (worker_id,),
+    )
+    offline = bool(row) and str(row.get("status") or "") == "offline"
+    _OFFLINE_CACHE[worker_id] = offline
+    return offline
+
+
 def check_timeouts() -> list[dict]:
     """超时的执行实例标记失败，返回需要上层重规划的任务。
 
@@ -30,6 +52,7 @@ def check_timeouts() -> list[dict]:
     维持按 started_at + task_timeout 的老逻辑。
     """
     timeout = db.setting_int("orchestrator.task_timeout", 120)
+    _OFFLINE_CACHE.clear()  # 每次巡检重新判定，别拿上一轮的结论
     running = db.q(
         "SELECT e.*, t.status AS task_status, t.current_execution_id AS current_exec "
         "FROM executions e JOIN tasks t ON t.id = e.task_id WHERE e.status='Running'"
@@ -58,18 +81,29 @@ def check_timeouts() -> list[dict]:
             except (TypeError, ValueError):
                 why = f"租约时间无法解析（{lease_until}），按超时回收"
             if not expired:
-                continue
+                # 租约还在，但持有它的 Worker 心跳早就断了：等租约自然到期（可能
+                # 长达一小时）会让任务一直卡在 Assigned，而 Worker 已经确定不在。
+                # 心跳超时是最可靠的「人已经不在了」信号，就地回收。
+                owner = str(execution.get("worker_id") or execution.get("agent_id") or "")
+                if not (owner and _worker_offline(owner)):
+                    continue
+                why = "Worker 心跳已超时离线，租约提前回收"
         else:
             if _age_seconds(execution["started_at"]) <= timeout:
                 continue
             why = f"超过 {timeout}s 未返回"
-        db.x(
-            "UPDATE executions SET status='Timeout', finished_at=?, error=? WHERE id=?",
+        changed = db.x(
+            "UPDATE executions SET status='Timeout', finished_at=?, error=? WHERE id=? AND status='Running'",
             (db.now(), why, execution["id"]),
         )
+        if changed != 1:
+            continue
+        if execution.get("agent_id"):
+            registry.record_result(str(execution["agent_id"]), False, 0)
         task = db.q1("SELECT * FROM tasks WHERE id=?", (execution["task_id"],))
         if task and task["id"] not in seen:
             seen.add(task["id"])
+            task["_timeout_reason"] = why
             stale.append(task)
             bus.publish(
                 "task.lease_expired" if lease_until else "task.timeout",

@@ -26,23 +26,23 @@ function paintRing(doneFrac, runFrac) {
 
 // 虚线连线：执行者卡右缘 → 分析整合卡内对应输入行；整合卡右缘 → 结果卡左缘
 let _needsRedraw = false;   // 本帧有元素还没布局好 → 稍后补画一次
-let _roBound = false;       // 尺寸监听是否已绑（每块 board 只绑一次）
+let _boardRo = null;        // 当前绑定的 ResizeObserver（随 #board 重建更换）
 
 function drawWires() {
   const board = $("#board");
   const svg = $("#wires");
   if (!board || !svg) return;
 
-  // 首次绘制时绑尺寸监听。绑在这里而不是模块顶层，因为 #board 是动态生成的，
-  // 顶层执行时还不存在（getElementById 会返回 null，等于没绑）。
-  // board 尺寸一变（任务增多、字体加载完）就重算 viewBox，否则 SVG 会被拉伸。
-  if (!_roBound && typeof ResizeObserver !== "undefined") {
-    _roBound = true;
+  // 每次 #board 重建时重新绑定尺寸监听，避免监听停留在已销毁的旧 DOM 上
+  if (!board.dataset.roBound && typeof ResizeObserver !== "undefined") {
+    board.dataset.roBound = "1";
+    if (_boardRo) _boardRo.disconnect();
     let roTimer = 0;
-    new ResizeObserver(() => {
+    _boardRo = new ResizeObserver(() => {
       clearTimeout(roTimer);
       roTimer = setTimeout(drawWires, 60);
-    }).observe(board);
+    });
+    _boardRo.observe(board);
   }
   const br = board.getBoundingClientRect();
   if (!br.width) return;
@@ -314,6 +314,7 @@ function catalogPanelHtml() {
       <input class="cat-filter" id="catalogFilter" type="search" placeholder="搜索名称 / 命令"
              value="${esc(STATE.CATALOG_STATE.filter)}" ${STATE.CATALOG_STATE.collapsed ? "disabled" : ""} />
       <button class="btn small" ${actAttr("catalogScan")}>重新扫描</button>
+      <button class="btn small" ${actAttr("customCliModal")} title="接入目录里没有的本地 CLI（qwen / aider / 自研工具）">+ 自定义通用 CLI</button>
       <button class="btn small primary" ${actAttr("catalogDiscover")}>按本机安装重建</button>
       <button class="btn small cat-toggle" aria-expanded="${!STATE.CATALOG_STATE.collapsed}"
               ${actAttr("catalogToggle")}>${STATE.CATALOG_STATE.collapsed ? "▸ 展开" : "▾ 收起"}</button>
@@ -425,7 +426,10 @@ function catalogGenericFormHtml(it) {
   const g = it.generic_config || {};
   const t = it.linked_terminal || {};
   const id = esc(it.id);
-  const bin = g.bin || it.generic_bin || it.cli || "";
+  // 本机已扫到的真实路径优先：CLI 装在非 PATH 目录（WinGet/Scoop/pnpm）或命中的是
+  // 官方别名时，回退到 generic_bin/cli 会把表单预填成一个「现在 which 不到」的名字，
+  // 保存后又变成「找不到可执行文件」。
+  const bin = g.bin || it.path || it.generic_bin || it.cli || "";
   const args = (g.args || []).map((x) => String(x).includes(" ") ? `"${x}"` : String(x)).join(" ");
   const via = g.prompt_via || "argv";
   const out = g.output || "text";
@@ -554,6 +558,103 @@ async function catalogGenericSubmit(id) {
   }
 }
 
+/* ---- 目录外 CLI（qwen / aider / 自研工具）----
+   网页端以前只能接目录里有的条目；启动器可以「手动填写可执行文件」，
+   两边口径分裂。这里补一个弹窗：填 bin → 可选自动探测 → 写入（custom-<名>）。 */
+function customCliModal() {
+  showModal(`
+    <div class="modal-head"><h2>接入自定义 CLI</h2>
+      <button class="x-btn" ${actAttr("closeModal")}>×</button></div>
+    <div class="modal-body">
+      <div class="field"><label>可执行文件（名称或完整路径）</label>
+        <input id="cc-bin" placeholder="例如 qwen / aider，或 D:\\tools\\qwen.exe" />
+        <span class="hint">不在 PATH 里也能接：填完整路径即可；本机找不到会提示</span></div>
+      <div class="field"><label>显示名（可选）</label>
+        <input id="cc-name" placeholder="默认用可执行文件名" /></div>
+      <div class="field"><label>固定参数（可选，空格分隔，支持引号）</label>
+        <input id="cc-args" placeholder="例如 run --no-tui" /></div>
+      <div class="form-row">
+        <div class="field"><label>提示词投递</label>
+          <select id="cc-via">
+            <option value="argv">argv（拼在命令末尾）</option>
+            <option value="stdin">stdin（写入标准输入）</option>
+          </select></div>
+        <div class="field"><label>输出解析</label>
+          <select id="cc-out">
+            <option value="text">text（纯文本）</option>
+            <option value="json">json（取结论字段）</option>
+            <option value="ndjson">ndjson（事件流）</option>
+          </select></div>
+      </div>
+      <div id="cc-probe" class="cat-probe-result" hidden></div>
+      <p class="cat-hint">「自动探测」会实际执行一次该 CLI（--help + 一句「回复两个字：就绪」），
+        只读不改文件，约 20 秒超时。探测只填表单，不落盘。
+        写入只落配置，点「重启桥」才会注册进 Agent 池。</p>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" ${actAttr("probeCustomCli")}>自动探测</button>
+      <div class="spacer"></div>
+      <button class="btn" ${actAttr("closeModal")}>取消</button>
+      <button class="btn primary" ${actAttr("submitCustomCli")}>写入并接入</button>
+    </div>`);
+  const bin = $("#cc-bin");
+  if (bin) bin.focus();
+}
+
+async function probeCustomCli() {
+  const out = $("#cc-probe");
+  const bin = ($("#cc-bin")?.value || "").trim();
+  if (!out) return;
+  if (!bin) { toast("先填可执行文件再探测", "err"); return; }
+  out.hidden = false;
+  out.className = "cat-probe-result probing";
+  out.innerHTML = `正在探测 <b>${esc(bin)}</b> …（约 20 秒内）`;
+  try {
+    const r = await api("/api/agent-catalog/probe", { method: "POST", body: { bin } });
+    const cfg = (r && r.config) || {};
+    if (!cfg.bin) {
+      out.className = "cat-probe-result warn";
+      out.innerHTML = esc((r && (r.warning || r.error)) || "探测没拿到配置建议，请手动填写");
+      return;
+    }
+    if ($("#cc-args") && (cfg.args || []).length) $("#cc-args").value = cfg.args.join(" ");
+    if ($("#cc-via") && cfg.prompt_via) $("#cc-via").value = cfg.prompt_via;
+    if ($("#cc-out") && cfg.output) $("#cc-out").value = cfg.output;
+    if ($("#cc-bin") && cfg.bin) $("#cc-bin").value = cfg.bin;
+    out.className = "cat-probe-result ok";
+    out.innerHTML = `已填入建议配置（置信度 ${esc(r.confidence || "low")}）。核对后点「写入并接入」。`;
+  } catch (e) {
+    out.className = "cat-probe-result err";
+    out.innerHTML = esc(`探测失败：${e.message}`);
+  }
+}
+
+async function submitCustomCli() {
+  const bin = ($("#cc-bin")?.value || "").trim();
+  if (!bin) { toast("可执行文件必填", "err"); return; }
+  const body = {
+    id: "",      // 空 id → 后端按 custom-<可执行文件名> 生成
+    bin,
+    name: ($("#cc-name")?.value || "").trim(),
+    args: ($("#cc-args")?.value || "").trim(),
+    prompt_via: $("#cc-via")?.value || "argv",
+    output: $("#cc-out")?.value || "text",
+  };
+  try {
+    const r = await api("/api/agent-catalog/generic", { method: "POST", body });
+    closeModal();
+    STATE.CATALOG_STATE.notice = (r && r.hint)
+      || "已接入；点「重启桥」后才会注册进 Agent 池";
+    if (r && !r.installed) {
+      STATE.CATALOG_STATE.notice += `\n⚠ 本机找不到「${bin}」：先装好它，或把可执行文件改成完整路径。`;
+    }
+    await loadCatalog(true);
+    toast(r && r.created ? "已接入自定义 CLI" : "配置已更新", "ok");
+  } catch (e) {
+    toast(`写入失败：${e.message || e}`, "err");
+  }
+}
+
 async function loadCatalog(force = false) {
   const body = $("#catalogBody");
   if (!body) return;
@@ -575,7 +676,7 @@ async function loadCatalog(force = false) {
       ? `<div class="empty catalog-stale">
            <b>后端还是旧代码，/api/agent-catalog 未注册。</b><br><br>
            前端是静态文件，刷新就生效；<b>后端 Python 进程必须重启</b>：<br>
-           <code>一键关闭.bat</code> → <code>一键开启.bat</code><br><br>
+           <code>python tools/stop_all.py</code> → <code>start-platform.bat</code><br><br>
            注意先确认 8000 端口只留一个平台实例（重复双击会起出多个，
            请求随机落到旧进程）。<code>netstat -ano -p tcp | findstr :8000</code>
          </div>`
@@ -686,7 +787,7 @@ async function catalogRestart(force = false) {
     // 别让人对着 "not found" 猜是不是按钮坏了。
     const stale = /not found|HTTP 404/i.test(String(e.message || ""));
     toast(stale
-      ? "后端还是旧代码：请重启平台（一键关闭.bat → 一键开启.bat）后再点重启桥"
+      ? "后端还是旧代码：请重启平台（python tools/stop_all.py → start-platform.bat）后再点重启桥"
       : `重启桥失败：${e.message}`, "err");
   }
 }

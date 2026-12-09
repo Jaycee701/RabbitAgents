@@ -157,21 +157,23 @@ def _upsert(kind: str, value: str, parent_id: str = "", meta: dict | None = None
     if not value:
         return ""
     key = _dedup_key(kind, value)
-    row = db.q1("SELECT id FROM assets WHERE dedup_key=?", (key,))
-    if row:
-        aid = row["id"]
-        if meta:
-            old = db.jloads(db.q1("SELECT meta FROM assets WHERE id=?", (aid,))["meta"], {}) or {}
-            merged = {**old, **meta}
-            db.x("UPDATE assets SET meta=?, updated_at=? WHERE id=?", (db.jdumps(merged), db.now(), aid))
+    with db.tx() as c:
+        row = c.execute("SELECT id, meta FROM assets WHERE dedup_key=?", (key,)).fetchone()
+        if row:
+            aid = row["id"]
+            if meta:
+                old = db.jloads(row["meta"], {}) or {}
+                merged = {**old, **meta}
+                c.execute("UPDATE assets SET meta=?, updated_at=? WHERE id=?",
+                          (db.jdumps(merged), db.now(), aid))
+            return aid
+        aid = db.new_id("as")
+        c.execute(
+            "INSERT INTO assets(id,kind,value,dedup_key,parent_id,meta,first_seen_at,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?)",
+            (aid, kind, value, key, parent_id or "", db.jdumps(meta or {}), db.now(), db.now()),
+        )
         return aid
-    aid = db.new_id("as")
-    db.x(
-        "INSERT INTO assets(id,kind,value,dedup_key,parent_id,meta,first_seen_at,updated_at) "
-        "VALUES(?,?,?,?,?,?,?,?)",
-        (aid, kind, value, key, parent_id or "", db.jdumps(meta or {}), db.now(), db.now()),
-    )
-    return aid
 
 
 def record(project_id: str, kind: str, value: str, parent_id: str = "",
@@ -208,8 +210,8 @@ def list_assets(project_id: str = "", kind: str = "", limit: int = 200) -> list[
     if project_id:
         rows = db.q(
             "SELECT a.* FROM assets a JOIN project_assets pa ON pa.asset_id=a.id "
-            "WHERE pa.project_id=? ORDER BY a.kind, a.value LIMIT ?",
-            (project_id, max(1, int(limit or 200))),
+            "WHERE pa.project_id=? AND (?='' OR a.kind=?) ORDER BY a.kind, a.value LIMIT ?",
+            (project_id, kind, kind, max(1, int(limit or 200))),
         )
     else:
         rows = db.q(
@@ -294,7 +296,7 @@ def extract_from_result(project_id: str, capability: str, data: dict) -> list[st
 
     # ---- 开放端口 → service ----
     for item in data.get("open") or []:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not host:
             continue
         port = item.get("port")
         if port is None:
@@ -306,7 +308,7 @@ def extract_from_result(project_id: str, capability: str, data: dict) -> list[st
 
     # ---- 命中路径 → endpoint ----
     for item in data.get("found") or []:
-        if not isinstance(item, dict):
+        if not isinstance(item, dict) or not host:
             continue
         path = str(item.get("path") or "")
         if not path:
@@ -325,12 +327,18 @@ def extract_from_result(project_id: str, capability: str, data: dict) -> list[st
             ids.append(aid)
 
     # ---- 多目标任务：payload.targets 里的每个主机都要进资产库 ----
-    for target in data.get("targets") or []:
-        host = _host_of(str(target))
-        if host and _is_ip(host):
-            aid = record(project_id, KIND_IP, host)
-            if aid:
-                ids.append(aid)
+    for target_item in data.get("targets") or []:
+        thost = _host_of(str(target_item))
+        if not thost:
+            continue
+        if _is_ip(thost):
+            aid = record(project_id, KIND_IP, thost)
+        else:
+            root = _domain_of(thost)
+            root_id = record(project_id, KIND_ROOT_DOMAIN, root)
+            aid = root_id if thost == root else record(project_id, KIND_SUBDOMAIN, thost, root_id)
+        if aid:
+            ids.append(aid)
 
     # ---- findings 里的目标/位置 → endpoint ----
     # 外部 Agent 报漏洞时一定会写「哪个 URL 的哪个参数」，这是最可靠的资产来源。
@@ -413,9 +421,9 @@ def backfill_project(project_id: str) -> int:
         # 与 engine._settle 同口径：把资产 id 写回任务 meta，「谁发现的」才有溯源
         meta = db.jloads(task.get("meta"), {}) or {}
         existing = set(meta.get("asset_ids") or [])
-        merged = list(existing | set(ids[:20]))
-        if merged != existing:
-            meta["asset_ids"] = merged
+        merged_set = existing | set(ids[:20])
+        if merged_set != existing:
+            meta["asset_ids"] = sorted(merged_set)
             db.x("UPDATE tasks SET meta=? WHERE id=?", (db.jdumps(meta), task["id"]))
     return len(list(dict.fromkeys(all_ids)))
 

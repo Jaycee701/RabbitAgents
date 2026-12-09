@@ -223,15 +223,16 @@ def list_verdicts(project_id: str = "", limit: int = 100) -> list[dict]:
 
 
 def get_verdict(verdict_id: str) -> dict | None:
-    """取完整裁决详情（含实际模型输入，可展开核对）。"""
+    """取完整裁决详情（含实际模型输入，可展开核对）。
+
+    input_text 存的是**纯文本**（不是 JSON）：以前先 jloads 再重查一遍原始值，
+    两次 SELECT + 一次无意义的解析，结果还是一样的字符串。
+    """
     row = db.q1("SELECT * FROM verdict_log WHERE id=?", (verdict_id,))
     if not row:
         return None
     item = dict(row)
-    item["input_text"] = db.jloads(item.get("input_text"), "") or item.get("input_text") or ""
-    # input_text 存的是纯文本，不是 JSON —— jloads 会失败，兜底用原值
-    raw = db.q1("SELECT input_text FROM verdict_log WHERE id=?", (verdict_id,))
-    item["input_text"] = (raw or {}).get("input_text") or ""
+    item["input_text"] = str(item.get("input_text") or "")
     return item
 
 
@@ -270,6 +271,8 @@ def _judge_agent() -> dict | None:
 
     agents = registry.list_agents()
     for a in agents:
+        if (a.get("kind") or "").lower() == "remote":
+            continue
         caps = {str(c).strip().lower() for c in (a.get("capabilities") or [])}
         if "security_review" in caps and a.get("status") in registry.ONLINE_STATES:
             return a

@@ -55,6 +55,14 @@ async function renderTraces() {
     STATE.TRACE_STATE.loaded = true;
     loadTracesIntoView();
   });
+  // 回车直接搜：输入关键词后要去点按钮是多余的（两框都绑上）。
+  ["#trQuery", "#trAgent"].forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") { e.preventDefault(); searchTraces(); }
+    });
+  });
   await loadTracesIntoView();
 }
 
@@ -247,12 +255,21 @@ async function loadToolStatsIntoView() {
   if (window.UiKit) UiKit.showSkeleton(box, 4, "list");
   try {
     const qs = STATE.STATS_STATE.projectId ? `?project_id=${encodeURIComponent(STATE.STATS_STATE.projectId)}` : "";
-    const data = await api(`/api/stats/tools${qs}`);
+    if (!qs) box.dataset.trafficQs = "?limit=25";
+    else box.dataset.trafficQs = `${qs}&limit=25`;
+    // 三个接口并行取，但任何一个挂了都不应该把整页弄成「读取失败」：
+    // 质量/流量是附加信息，工具统计才是主体。
+    const [data, quality, traffic] = await Promise.all([
+      api(`/api/stats/tools${qs}`),
+      api(`/api/metrics/quality${qs}`).catch(() => null),
+      api(`/api/traffic${box.dataset.trafficQs}`).catch(() => null),
+    ]);
     const tools = data.tools || [];
+    const extras = qualityCardHtml(quality) + trafficCardHtml(traffic);
     if (!tools.length) {
-      box.innerHTML = window.UiKit
+      box.innerHTML = (window.UiKit
         ? UiKit.emptyStateHtml({ title: "还没有工具调用记录", hint: "跑几个任务后再来看" })
-        : `<div class="empty">还没有工具调用记录</div>`;
+        : `<div class="empty">还没有工具调用记录</div>`) + extras;
       return;
     }
     const max = tools[0].calls || 1;
@@ -277,10 +294,72 @@ async function loadToolStatsIntoView() {
       <div class="muted" style="font-size:11px;margin-top:12px;border-top:0.5px solid var(--line);padding-top:8px">
         字段可信度：调用次数来自执行步骤，可靠；成功率仅 codex exit_code 可得，其余为「无数据」；
         平均耗时因步骤无单步时间戳暂不提供 —— 宁可留空，不编造数字。
-      </div>`;
+      </div>
+      ${extras}`;
   } catch (e) {
     box.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`;
   }
+}
+
+/* ---- 质量基线（/api/metrics/quality）---- */
+function qualityCardHtml(q) {
+  if (!q) return "";
+  const ex = q.executions || {};
+  const cost = q.cost || {};
+  const ev = q.evidence || {};
+  const pct = (v) => `${Math.round(Number(v || 0) * 1000) / 10}%`;
+  const routing = (q.routing || []).slice(0, 6);
+  return `<div class="card" style="margin-top:14px">
+    <div class="card-head"><h3>质量基线</h3>
+      <span class="sub">${q.scope === "all" ? "全局" : "本项目"} · 只读聚合</span></div>
+    <div class="card-body">
+      <div class="grid cols-4" style="gap:10px">
+        <div><div class="muted" style="font-size:11px">执行成功</div>
+          <b>${pct(ex.success_rate)}</b><div class="muted" style="font-size:11px">${ex.succeeded || 0}/${ex.total || 0} 次</div></div>
+        <div><div class="muted" style="font-size:11px">首次通过</div>
+          <b>${pct(ex.first_pass_rate)}</b><div class="muted" style="font-size:11px">attempt=1 即成功</div></div>
+        <div><div class="muted" style="font-size:11px">Token / 成本</div>
+          <b>${Number(cost.total_tokens || 0).toLocaleString()}</b>
+          <div class="muted" style="font-size:11px">$${cost.usd || 0}</div></div>
+        <div><div class="muted" style="font-size:11px">证据覆盖</div>
+          <b>${pct(ev.steps_rate)}</b>
+          <div class="muted" style="font-size:11px">流量留痕 ${pct(ev.traffic_rate)}</div></div>
+      </div>
+      ${routing.length ? `<div class="table-wrap" style="margin-top:10px">
+        <table><thead><tr><th>Agent</th><th>执行</th><th>成功</th><th>历史成功率</th></tr></thead>
+        <tbody>${routing.map((r) => `<tr>
+          <td class="mono">${esc(r.agent_id || "-")}</td>
+          <td>${r.executions || 0}</td><td>${r.succeeded || 0}</td>
+          <td>${pct(r.success_rate)}${r.historic_success_rate != null ? `（历史 ${pct(r.historic_success_rate)}）` : ""}</td>
+        </tr>`).join("")}</tbody></table></div>` : ""}
+      <div class="muted" style="font-size:11px;margin-top:8px">
+        截断率 ${pct((q.context || {}).truncated_rate)} · 丢弃字符 ${Number((q.context || {}).dropped_chars || 0).toLocaleString()}
+      </div>
+    </div>
+  </div>`;
+}
+
+/* ---- 近期流量留痕（/api/traffic）---- */
+function trafficCardHtml(t) {
+  if (!t) return "";
+  const items = t.traffic || [];
+  const stats = t.stats || {};
+  return `<div class="card" style="margin-top:14px">
+    <div class="card-head"><h3>近期流量留痕</h3>
+      <span class="sub">最近 ${items.length} 条 · 共 ${stats.total != null ? stats.total : t.count || 0} 条</span></div>
+    <div class="card-body">
+      ${items.length ? `<div class="table-wrap" style="max-height:320px;overflow:auto">
+        <table><thead><tr><th>时间</th><th>方法</th><th>状态</th><th>耗时</th><th>目标</th></tr></thead>
+        <tbody>${items.map((x) => `<tr>
+          <td class="muted mono">${esc(hhmmss(x.ts || x.created_at || ""))}</td>
+          <td class="mono">${esc(x.method || "-")}</td>
+          <td>${x.status ? `<span class="tag ${Number(x.status) < 400 ? "ok" : "err"}">${esc(x.status)}</span>` : `<span class="tag mute">—</span>`}</td>
+          <td class="muted">${x.latency_ms != null ? esc(dur(x.latency_ms)) : "-"}</td>
+          <td class="mono trunc" style="max-width:360px" title="${esc(x.url || "")}">${esc(x.url || "-")}</td>
+        </tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">还没有流量记录。原生工具与 MCP 代调都会留痕。</div>`}
+    </div>
+  </div>`;
 }
 
 /* ---------------- #8 汇总报告导出 ---------------- */
@@ -436,8 +515,9 @@ async function renderBridgeHealth() {
 }
 
 async function loadBridgeHealthIntoView(fromRetry = false) {
+  if (fromRetry && STATE.route !== "bridges") return null;
   const box = $("#view");
-  if (!box) return;
+  if (!box) return null;
   try {
     const data = await api("/api/bridges/health");
     const bridges = data.bridges || [];
@@ -493,10 +573,11 @@ function scheduleBridgeRetry(maxAttempts = 5) {
   STATE.BRIDGE_RETRY.count++;
   if (STATE.BRIDGE_RETRY.count > maxAttempts) { STATE.BRIDGE_RETRY.count = 0; return; }
   STATE.BRIDGE_RETRY.timer = setTimeout(async () => {
+    if (STATE.route !== "bridges") { STATE.BRIDGE_RETRY.count = 0; return; }
     // 一次加载同时完成「拉数据 + 渲染」，用返回的 data 判断续轮，
     // 全程只打一次接口、计数只加一次。
     const d = await loadBridgeHealthIntoView(true);
-    if (d && d.offline > 0) scheduleBridgeRetry(maxAttempts);
+    if (d && d.offline > 0 && STATE.route === "bridges") scheduleBridgeRetry(maxAttempts);
     else STATE.BRIDGE_RETRY.count = 0;
   }, delay);
 }
@@ -658,7 +739,7 @@ function convBubble(m) {
     : (m.actor || "");
   const body = cleanBrokenText(m.body || "");
   const bodyHtml = body.length > 600 && window.UiKit
-    ? UiKit.expandableHtml(esc(body), { limit: 600, label: "展开全文" })
+    ? UiKit.expandableHtml(body, { limit: 600, label: "展开全文" })
     : `<div class="conv-text">${esc(body)}</div>`;
   const failed = m.status === "failed" || m.level === "error";
   const kindTag = { dispatch: "下发", assign: "分工", inbox: "收到", reply: "返回", note: "事件" }[m.kind] || m.kind;

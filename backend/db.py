@@ -127,6 +127,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_project ON tasks(project_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
+-- 「某 Agent 名下还有多少在飞任务」：注销 Agent / 重建指标都按 (agent_id, status) 查，
+-- 没索引就是全表扫。
+CREATE INDEX IF NOT EXISTS idx_tasks_agent_status ON tasks(agent_id, status);
 
 CREATE TABLE IF NOT EXISTS task_edges (
     task_id TEXT NOT NULL,
@@ -134,6 +137,8 @@ CREATE TABLE IF NOT EXISTS task_edges (
     relation TEXT NOT NULL DEFAULT 'depends_on',
     PRIMARY KEY (task_id, depends_on)
 );
+-- 反向查「谁依赖我」：解锁下游任务 / 级联失败都要按 depends_on 找边。
+CREATE INDEX IF NOT EXISTS idx_edges_depends ON task_edges(depends_on);
 
 -- 资产真值库：全局共享，跨项目复用。
 -- dedup_key 由程序计算（kind:value），Agent 只提交原始信息。
@@ -196,6 +201,10 @@ CREATE TABLE IF NOT EXISTS executions (
     meta TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_exec_task ON executions(task_id);
+-- 实时计数（agents.running / 并发容量）按 (status, agent_id) 过滤；
+-- 项目详情按 (project_id, started_at) 取「每个任务最近一次执行」。
+CREATE INDEX IF NOT EXISTS idx_exec_status ON executions(status, agent_id);
+CREATE INDEX IF NOT EXISTS idx_exec_project ON executions(project_id, started_at);
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -249,6 +258,8 @@ CREATE TABLE IF NOT EXISTS memories (
     reviewed_at TEXT,
     expires_at TEXT
 );
+-- 经验检索与过期清扫都按 (status, created_at) 走。
+CREATE INDEX IF NOT EXISTS idx_memories_status_created ON memories(status, created_at);
 
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY,
@@ -262,6 +273,8 @@ CREATE TABLE IF NOT EXISTS approvals (
     decided_at TEXT,
     decided_by TEXT
 );
+-- 调度每轮都要问「这个任务有没有已批准的审批」，按 (project_id, task_id, status) 查。
+CREATE INDEX IF NOT EXISTS idx_approvals_proj_task ON approvals(project_id, task_id, status);
 
 -- 复核门留痕：
 -- 每次裁决都存**实际送给模型的输入**与 SHA-256 指纹，事后可展开核对。
@@ -435,12 +448,31 @@ def conn() -> sqlite3.Connection:
     return c
 
 
+def close_thread_conn() -> None:
+    """关闭当前线程持有的连接（供短生命期工作线程收尾调用）。
+
+    HTTP 请求线程在 keep-alive 下活得比一个请求久得多：不主动关，每次
+    新建线程都会多一条 SQLite 句柄，直到进程退出才被 atexit 扫到。
+    只关**本线程**的连接 —— sqlite3 连接不能跨线程关闭。
+    """
+    c = getattr(_local, "conn", None)
+    if c is None:
+        return
+    _local.conn = None
+    try:
+        c.close()
+    except sqlite3.Error:
+        pass
+
+
 # schema 版本（2026-12-03 优化）：user_version 记录库已演进到哪一步。
 #   1 = 初始 SCHEMA（executescript，IF NOT EXISTS 幂等）
 #   2 = MIGRATIONS 补列 + 唯一索引（idem / task_id 等）
+#   3 = mcp_servers.env（stdio 显式环境变量）
+#   4 = 热路径索引（executions/tasks/approvals/memories/task_edges）
 # 演进规则：新增列/索引 → 在 MIGRATIONS 或 _migrate 里加步骤 + 抬版本号；
 # 已应用的库只跑增量（ver < SCHEMA_VERSION 才进 _migrate）。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 MIGRATIONS = {
     "approvals": {"expires_at": "TEXT", "policy_snapshot": "TEXT NOT NULL DEFAULT '{}'"},
@@ -490,10 +522,11 @@ MIGRATIONS = {
     # 没有这一列时弹窗下拉只能停在第一项，重出会把「漏洞报告」按「完整版」重做一遍。
     "reports": {"archived_at": "TEXT", "archived_by": "TEXT NOT NULL DEFAULT ''",
                 "template": "TEXT NOT NULL DEFAULT ''"},
-    # MCP 支持 stdio 传输：url 为空时用 command + args 起子进程
+    # MCP 支持 stdio 传输：url 为空时用 command + args 起子进程，env 显式注入环境
     "mcp_servers": {"transport": "TEXT NOT NULL DEFAULT 'http'",
                     "command": "TEXT NOT NULL DEFAULT ''",
-                    "args": "TEXT NOT NULL DEFAULT '[]'"},
+                    "args": "TEXT NOT NULL DEFAULT '[]'",
+                    "env": "TEXT NOT NULL DEFAULT '{}'"},
     # 任务的结构化描述。原先只有 description 一段自由文本，导致「目标是什么、
     # 交付什么、什么算做完」全靠从文字里猜 —— 主 Agent 拆解时说不清，
     # 子 Agent 执行时也只能猜。这里把四要素拆成独立列。
@@ -579,6 +612,20 @@ def _migrate(conn_: sqlite3.Connection) -> None:
         conn_.execute("CREATE INDEX IF NOT EXISTS idx_usage_task ON llm_usage(task_id)")
     except sqlite3.Error:
         pass
+    # v4 热路径索引：老库已经建过表，SCHEMA 里的 CREATE INDEX 只在首次
+    # init_db 时随 executescript 跑到；升级路径必须在这里补一遍。
+    for ddl in (
+        "CREATE INDEX IF NOT EXISTS idx_exec_status ON executions(status, agent_id)",
+        "CREATE INDEX IF NOT EXISTS idx_exec_project ON executions(project_id, started_at)",
+        "CREATE INDEX IF NOT EXISTS idx_tasks_agent_status ON tasks(agent_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_approvals_proj_task ON approvals(project_id, task_id, status)",
+        "CREATE INDEX IF NOT EXISTS idx_memories_status_created ON memories(status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_edges_depends ON task_edges(depends_on)",
+    ):
+        try:
+            conn_.execute(ddl)
+        except sqlite3.Error:
+            pass
     _ensure_single_master(conn_)
 
 
@@ -776,7 +823,8 @@ def tx() -> Iterator[sqlite3.Connection]:
         try:
             yield c
         except Exception:
-            c.execute("ROLLBACK")
+            if c.in_transaction:
+                c.execute("ROLLBACK")
             raise
         else:
             c.execute("COMMIT")
@@ -877,6 +925,7 @@ def reset_all(force: bool = False) -> None:
         "task_edges", "executions", "tasks", "reports", "approvals",
         "plan_versions", "memories", "events", "llm_usage", "projects", "agents",
         "agent_metrics", "audit", "mcp_servers", "workers", "settings",
+        "project_assets", "assets", "traffic_log", "verdict_log", "findings", "payloads",
     ):
         x(f"DELETE FROM {table}")
     # 配置回到默认值：行必须存在（有单独用例断言这一点），值必须是默认的。

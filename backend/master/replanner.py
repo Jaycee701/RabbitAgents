@@ -92,14 +92,14 @@ def decide(task: dict, error: str, attempt: int, tried_agents: list[str]) -> dic
         endpoint = ""
     if endpoint:
         retry_policy.note_failure(endpoint)
-        if retry_policy.circuit_open(endpoint):
+        if not retry_policy.circuit_open(endpoint):
             retry_policy.trip_circuit(endpoint)
 
     # ---- 分层的次数上限 ----
     if layer != retry_policy.INTENT:
         # 非意图类失败走本层的次数上限（配置了就用它，没配置就退回全局）
         layer_limit = retry_policy.attempts_for(layer)
-        if layer_limit >= 0 and attempt >= layer_limit:
+        if layer_limit >= 0 and attempt > layer_limit:
             return {
                 "action": "fail",
                 "reason": f"{layer} 类失败已达重试上限（{layer_limit} 次）：{error_text[:100]}",
@@ -107,9 +107,24 @@ def decide(task: dict, error: str, attempt: int, tried_agents: list[str]) -> dic
             }
 
     if layer == retry_policy.PROVIDER and endpoint:
-        # 端点侧问题：先冷却，别立刻再打同一端点
+        # 端点侧问题：先冷却，别立刻再打同一端点。
+        # 已熔断时**优先换人**：继续把任务塞回坏端点，只会把重试次数烧光，
+        # 而旁边健康的 Worker 一直空闲。
         cool = retry_policy.provider_cooldown(endpoint)
         if cool > 0:
+            if attempt < max_attempts:
+                ranked = [c for c in registry.candidates(task, exclude=tried_agents)
+                          if c.get("score")]
+                if ranked:
+                    best = ranked[0]
+                    return {
+                        "action": "reassign",
+                        "agent_id": best["agent"]["id"],
+                        "agent_name": best["agent"]["name"],
+                        "reason": (f"端点熔断中（还剩 {int(cool)} 秒），改派 "
+                                   f"{best['agent']['name']}：{error_text[:80]}"),
+                        "layer": layer,
+                    }
             return {
                 "action": "retry",
                 "reason": f"端点处于冷却中（还剩 {int(cool)} 秒）：{error_text[:80]}",
@@ -138,10 +153,14 @@ def decide(task: dict, error: str, attempt: int, tried_agents: list[str]) -> dic
                 "reason": f"第 {attempt} 次失败（{error_text[:80]}），改派 {best['agent']['name']}",
                 "layer": layer,
             }
+        delay = int(retry_policy.next_delay(layer, attempt) or 0)
         return {
             "action": "retry",
             "reason": f"第 {attempt} 次失败（{error_text[:80]}），无更优 Agent，原 Agent 重试",
             "layer": layer,
+            # 让下一轮真的等一等：没有这个延迟，退避配置形同虚设，坏任务会
+            # 在一次 tick 里把重试次数打满。
+            **({"retry_after": delay} if delay > 0 else {}),
         }
 
     return {"action": "fail", "reason": f"已重试 {attempt} 次仍失败：{error_text[:120]}", "layer": layer}

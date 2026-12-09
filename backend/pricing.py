@@ -13,9 +13,12 @@ deepseek-flash 计费（官方文档 (1) 明确说明旧模型已下线、按 Fl
 """
 from __future__ import annotations
 
-from datetime import datetime, time
+from datetime import datetime, time, timedelta, timezone
 
 from . import config, db
+
+# 价格表按北京时间（UTC+8）划峰谷，不跟随本机时区或夏令时。
+_CST = timezone(timedelta(hours=8))
 
 # model → (缓存命中输入, 未命中输入, 输出)  单位：元 / 百万 tokens，高峰价
 PEAK = {
@@ -68,7 +71,13 @@ def is_peak(ts: str) -> bool:
     普通周末（全天空闲） > 工作日的峰谷时段。
     """
     try:
-        dt = datetime.fromisoformat(str(ts).replace("Z", "+08:00"))
+        raw = str(ts or "").strip()
+        # `2026-04-15T01:00:00Z` 是 UTC：直接替换成 "+08:00" 是错的
+        # （它只是换标签，不换时间：UTC 01:00 实际是北京 09:00 峰段，
+        # 旧写法会把它当北京 01:00 算空闲）。这里先归一到 UTC+8 再判。
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00") if raw.endswith("Z") else raw)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(_CST)
     except (ValueError, TypeError):
         return True  # 时间解析不了时按高峰（保守）
     day = dt.date().isoformat()

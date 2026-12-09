@@ -15,11 +15,13 @@ import os
 import re
 import stat
 import tempfile
+import threading
 from pathlib import Path
 
 from . import config
 
 ENV_PATH = config.ROOT / ".env"
+_ENV_LOCK = threading.Lock()
 
 # key -> (provider, label, secret, hint)
 FIELDS: dict[str, tuple[str, str, bool, str]] = {
@@ -105,60 +107,71 @@ def snapshot() -> dict:
 
 def update(values: dict | None, remove: list[str] | None = None) -> dict:
     """白名单更新 .env，原子替换。非白名单键一律忽略。"""
-    wanted = {str(k).strip(): str(v).strip() for k, v in (values or {}).items()
-              if str(k).strip() in FIELDS}
-    drop = {str(k).strip() for k in (remove or []) if str(k).strip() in FIELDS}
-    for key, value in wanted.items():
-        if len(value) > 8192:
-            raise ValueError(f"{key} 过长（上限 8192 字符）")
-        # .env 是行协议：值里塞 \n / \r 就能伪造出白名单之外的键
-        # （实测 DEEPSEEK_MODEL=x\nPI_API_KEY=evil 会让 PI_API_KEY 凭空出现）。
-        # 单个标量值不允许跨行，从源头拒掉，比读侧打补丁干净。
-        if "\n" in value or "\r" in value:
-            raise ValueError(f"{key} 的值不能包含换行符")
+    with _ENV_LOCK:
+        current = read_env()
+        drop = {str(k).strip() for k in (remove or []) if str(k).strip() in FIELDS}
+        wanted: dict[str, str] = {}
+        for k, raw_v in (values or {}).items():
+            key = str(k).strip()
+            if key not in FIELDS or key in drop or raw_v is None:
+                continue
+            value = str(raw_v).strip()
+            # "留空表示保持原值"：空串不覆盖；掩码串不覆盖原密钥
+            if not value:
+                continue
+            if FIELDS[key][2] and current.get(key) and value == _mask(current[key]):
+                continue
+            if len(value) > 8192:
+                raise ValueError(f"{key} 过长（上限 8192 字符）")
+            # .env 是行协议：值里塞 \n / \r 就能伪造出白名单之外的键
+            # （实测 DEEPSEEK_MODEL=x\nPI_API_KEY=evil 会让 PI_API_KEY 凭空出现）。
+            # 单个标量值不允许跨行，从源头拒掉，比读侧打补丁干净。
+            if "\n" in value or "\r" in value:
+                raise ValueError(f"{key} 的值不能包含换行符")
+            wanted[key] = value
 
-    lines: list[str] = []
-    existing: set[str] = set()
-    if ENV_PATH.exists():
-        lines = ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
-    out: list[str] = []
-    for raw in lines:
-        m = _LINE.match(raw)
-        if not m or m.group(1) not in FIELDS:
-            out.append(raw)
-            continue
-        key = m.group(1)
-        existing.add(key)
-        if key in drop:
-            continue
-        if key in wanted:
-            out.append(f"{key}={wanted[key]}")
-        else:
-            out.append(raw)
-    for key, value in wanted.items():
-        if key not in existing:
-            out.append(f"{key}={value}")
-    # 保证末尾换行，避免下一段注释粘在最后一个值上
-    while out and not out[-1].strip():
-        out.pop()
-    payload = "\n".join(out) + "\n"
+        lines: list[str] = []
+        existing: set[str] = set()
+        if ENV_PATH.exists():
+            lines = ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        out: list[str] = []
+        for raw in lines:
+            m = _LINE.match(raw)
+            if not m or m.group(1) not in FIELDS:
+                out.append(raw)
+                continue
+            key = m.group(1)
+            existing.add(key)
+            if key in drop:
+                continue
+            if key in wanted:
+                out.append(f"{key}={wanted[key]}")
+            else:
+                out.append(raw)
+        for key, value in wanted.items():
+            if key not in existing:
+                out.append(f"{key}={value}")
+        # 保证末尾换行，避免下一段注释粘在最后一个值上
+        while out and not out[-1].strip():
+            out.pop()
+        payload = "\n".join(out) + "\n"
 
-    ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".env.", dir=str(ENV_PATH.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(payload)
-            fh.flush()
-            os.fsync(fh.fileno())
+        ENV_PATH.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".env.", dir=str(ENV_PATH.parent))
         try:
-            os.chmod(tmp_name, stat.S_IRUSR | stat.S_IWUSR)
-        except OSError:
-            pass
-        os.replace(tmp_name, ENV_PATH)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return snapshot()
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp_name, stat.S_IRUSR | stat.S_IWUSR)
+            except OSError:
+                pass
+            os.replace(tmp_name, ENV_PATH)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        return snapshot()
