@@ -16,6 +16,12 @@ RabbitAgents 是一个多 Agent 协同办公平台：主 Agent 负责整体分�
   <img src="docs/ui/01-dashboard.png" alt="控制总览" width="720" />
 </div>
 
+> Windows 独立启动器（扫描本机 CLI、建终端表、一键拉起服务与桥）：
+
+<div align="center">
+  <img src="docs/ui/00-launcher.png" alt="Windows 启动器" width="720" />
+</div>
+
 ---
 
 ## 目录
@@ -158,6 +164,12 @@ Windows 下可双击 `check-ready.bat`。
   <img src="docs/ui/20-collab.png" alt="协同指挥台" width="720" />
 </div>
 
+主 Agent 完整编排会话（`#/chat` — 左侧规划与 Worker 会话树，右侧「纯问答 / 派任务」实时引导）：
+
+<div align="center">
+  <img src="docs/ui/24-chat.png" alt="主 Agent 对话" width="720" />
+</div>
+
 ### 2.3 控制总览
 
 - 活跃项目数、在飞任务、今日执行、待办审批
@@ -177,6 +189,16 @@ Windows 下可双击 `check-ready.bat`。
 
 <div align="center">
   <img src="docs/ui/03-agents.png" alt="Agent 池" width="720" />
+</div>
+
+MCP 工具网关与任务模板市场：
+
+<div align="center">
+  <img src="docs/ui/21-mcp.png" alt="MCP 工具网关" width="720" />
+</div>
+
+<div align="center">
+  <img src="docs/ui/22-templates.png" alt="任务模板市场" width="720" />
 </div>
 
 ### 2.5 Agent 池
@@ -217,6 +239,10 @@ Windows 下可双击 `check-ready.bat`。
 
 <div align="center">
   <img src="docs/ui/13-responsive-1024.png" alt="攻击面参考视图" width="720" />
+</div>
+
+<div align="center">
+  <img src="docs/ui/23-assets.png" alt="资产与发现" width="720" />
 </div>
 
 ---
