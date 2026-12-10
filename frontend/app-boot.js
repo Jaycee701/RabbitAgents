@@ -93,6 +93,7 @@ const VIEWS = {
   tasks: renderTasks,
   graph: () => renderProjectSubView(() => window.AttackGraph.render()),
   flow: () => renderProjectSubView(() => window.TaskFlow.render()),
+  collab: () => window.CollabStage.render(),
   agents: renderAgents,
   chat: () => renderProjectSubView(() => window.MasterChat.render()),
   memory: renderMemory,
@@ -296,6 +297,11 @@ function refresh(immediate = false) {
         try { await loadProjects(); } catch (e) { /* 拉不到就画旧快照 */ }
         if (window.TaskFlow) window.TaskFlow.tick();
         renderHeader();
+      } else if (STATE.route === "collab") {
+        // 协同指挥台同理：先重拉项目（任务状态/执行者会变），再走 tick 就地面标
+        try { await loadProjects(); } catch (e) { /* 拉不到就画旧快照 */ }
+        if (window.CollabStage) window.CollabStage.tick();
+        renderHeader();
       } else if (STATE.route === "security") {
         await renderSecurity();
         renderHeader();
@@ -383,6 +389,11 @@ function connectStream() {
     if (SEEN.size > 600) SEEN.delete(SEEN.values().next().value);
     STATE.events.push(data);
     if (STATE.events.length > 400) STATE.events.shift();
+
+    // 协同指挥台：把同一条事件直接变成画布上的双向光束（派发/回传/审批）
+    if (!replay && STATE.route === "collab" && window.CollabStage && window.CollabStage.onEvent) {
+      try { window.CollabStage.onEvent(data); } catch (e) { /* 动效失败不能影响主流程 */ }
+    }
 
     // 主 Agent 思考流：直接贴进面板，不触发整页重绘（否则会打断滚动）
     if (data.type === "master.thinking_start") {

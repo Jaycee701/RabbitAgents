@@ -570,6 +570,7 @@ const TITLES = {
   tasks: ["项目", "项目流程", "执行者 → 分析整合 → 结果去向"],
   graph: ["可视化", "攻击图", "目标 → 主机 → 服务 → 接口 → 发现，随任务实时生长"],
   flow: ["编排", "任务流程图", "主 Agent 分派 + 上下游依赖"],
+  collab: ["协同", "协同指挥台", "主 Agent 统筹指挥 · Worker 实时执行与结果回传"],
   agents: ["注册表", "Agent 池", "先按能力过滤，再加权评分派单"],
   chat: ["引导", "主 Agent 会话", "给主 Agent 发消息，引导探索方向或下达任务"],
   memory: ["长期记忆", "记忆中心", "审核、检索与失效治理"],
@@ -610,13 +611,15 @@ function renderHeader() {
       : waiting ? `<span><i class="sdot warn"></i>${waiting} 个任务待审批</span>`
       : `<span><i class="sdot"></i>${done}/${tasks.length} 任务完成${failed ? ` · ${failed} 失败` : ""}</span>`;
     meta = `<b>${agents.size} 执行者</b><span>${groups} 分组</span>${live}`;
-    // 攻击图 / 主 Agent 会话都是项目级视图：入口跟着项目走，不再占全局侧栏。
-    // 用 goHash 走既有 hash 路由，两个组件本身不用改；从那里靠头部「返回项目流程」回来。
+    // 攻击图 / 任务流程图 / 主 Agent 会话都是项目级视图：入口跟着项目走，不再占全局侧栏。
+    // 用 goHash 走既有 hash 路由，几个组件本身不用改；从那里靠头部「返回项目流程」回来。
     tools = `
       <button class="btn small ph-nav nav-graph" ${actAttr("goHash", ["#/graph"])}
               title="查看本项目的攻击图：目标 → 主机 → 服务 → 接口 → 发现"><span class="ic">${ico("tree", 14)}</span>攻击图</button>
       <button class="btn small ph-nav nav-flow" ${actAttr("goHash", ["#/flow"])}
               title="查看本项目的任务流程图：主 Agent 分派 + 上下游依赖"><span class="ic">${ico("branch", 14)}</span>任务流程图</button>
+      <button class="btn small ph-nav nav-collab" ${actAttr("goHash", ["#/collab"])}
+              title="实时可视化主 Agent 指挥调用各 Worker Agent 的协同过程"><span class="ic">${ico("branch", 14)}</span>协同指挥台</button>
       <button class="btn small ph-nav nav-chat" ${actAttr("goHash", ["#/chat"])}
               title="给主 Agent 发消息，引导本项目的探索方向"><span class="ic">${ico("chat", 14)}</span>主 Agent 会话</button>
       <span class="ph-sep" aria-hidden="true"></span>
@@ -638,6 +641,12 @@ function renderHeader() {
       dashboard: [`<b>${c.projects ?? 0} 项目</b>`, `<span>${c.tasks ?? 0} 任务</span>`, `<span>${c.executions ?? 0} 次执行</span>`, `<span><i class="sdot ${c.inflight ? "run" : ""}"></i>${c.inflight ?? 0} 线程执行中</span>`],
       agents: [`<b>${c.agents_online ?? 0}/${c.agents_total ?? 0} 在线</b>`, `<span>成功率 ${c.executions ? Math.round((c.success_rate || 0) * 100) + "%" : "—"}</span>`, `<span>平均 ${dur(c.avg_latency_ms)}</span>`],
       conversation: [`<b>${c.agents_online ?? 0} Agent 在线</b>`, `<span>${(STATE.events || []).length} 条本次会话事件</span>`],
+      collab: [
+        `<b>${esc((STATE.project && STATE.project.name) || "未选项目")}</b>`,
+        `<span>${c.agents_online ?? 0}/${c.agents_total ?? 0} Agent 在线</span>`,
+        `<span>${c.inflight ?? 0} 项执行中</span>`,
+        `<span>${STATE.master?.planner_ready ? `主 Agent · ${esc(STATE.master.planner_name)}` : "未设主 Agent"}</span>`,
+      ],
       memory: [`<b>${c.pending_memories ?? 0} 待审</b>`, `<span>审核后才进入检索池</span>`],
       security: [`<b>${c.pending_approvals ?? 0} 待审批</b>`, `<span>越界动作一律硬拒</span>`],
       reports: [
@@ -650,12 +659,15 @@ function renderHeader() {
     meta = extra.join("") || esc(subDefault);
     // 攻击图 / 主 Agent 会话从项目工具条进来，头部要说明「这是哪个项目」并给出回去的路。
     // 侧栏已经没有它们的入口了，没有这个按钮就等于进去出不来。
-    if (STATE.route === "graph" || STATE.route === "chat" || STATE.route === "flow") {
+    if (STATE.route === "graph" || STATE.route === "chat" || STATE.route === "flow" || STATE.route === "collab") {
       const pname = STATE.project && STATE.project.name;
-      meta = pname
-        ? `<b>${esc(pname)}</b><span>${esc(subDefault)}</span>`
-        : esc(subDefault);
       tools = `<button class="btn small" ${actAttr("goHash", ["#/tasks"])}>← 返回项目流程</button>`;
+      // 协同指挥台自带项目概况 meta，不要被这里的「项目名 + 副标题」盖掉
+      if (STATE.route !== "collab") {
+        meta = pname
+          ? `<b>${esc(pname)}</b><span>${esc(subDefault)}</span>`
+          : esc(subDefault);
+      }
     }
   }
 
@@ -967,6 +979,8 @@ function setNavCounts() {
   const map = {
     dashboard: c.projects,
     tasks: c.tasks,
+    // 协同指挥台的角标 = 当前正在跑的 Agent 数，一眼看出几个人在干活
+    collab: (STATE.agents || []).filter((a) => agentStatusOf(a) === "busy").length || null,
     agents: c.agents_total,
     assets: (STATE.ASSETVIEW && STATE.ASSETVIEW.data && STATE.ASSETVIEW.data.assets)
       ? STATE.ASSETVIEW.data.assets.length : null,

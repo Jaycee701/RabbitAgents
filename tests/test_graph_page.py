@@ -81,11 +81,15 @@ class ProjectSubViewNavTest(unittest.TestCase):
         self.assertNotIn('href="#/graph"', self.html)
         self.assertNotIn('href="#/chat"', self.html)
         # 只搬这两个，其它模块导航仍在。
-        # collab 已于 2026-12-02 合并进 conversation（同一批事件的两种呈现），
-        # 侧栏不再有独立入口。
+        # 协同指挥台（#/collab）是 2026-12 重新做的一级入口（全新实现，
+        # 不是 2026-12-02 那个被并进 conversation 的旧 collab），
+        # 因此这里不再禁止它出现在侧栏；旧的「侧栏无 collab」断言随之作废。
         for href in ("#/tasks", "#/agents", "#/conversation", "#/memory", "#/security", "#/reports"):
             self.assertIn(f'href="{href}"', self.html, href)
-        self.assertNotIn('href="#/collab"', self.html)
+        self.assertIn('href="#/collab"', self.html)
+        # graph / chat 仍必须是项目级子视图（只在项目工具条里出现），别借着 collab 一起搬回侧栏
+        self.assertNotIn('href="#/graph"', self.html)
+        self.assertNotIn('href="#/chat"', self.html)
 
     def test_project_toolbar_has_both_entries(self):
         self.assertIn('actAttr("goHash", ["#/graph"])', self.app)
